@@ -538,6 +538,43 @@ markov = { initial = "fast", step_ms = 1000, p = { fast = { fast = 0.95, down = 
 | `[scenarios.x]` with `stream = 3` | — | ConfigError `scenarios.x.stream is set by the runner` |
 | `[scenarios.x]` with both `schedule` and `markov` | — | ConfigError `scenarios.x needs exactly one of schedule and markov` |
 
+### Two-server availability scenarios
+
+These benchmark recipes exercise [AnxiousRetry](../../ingress/retry_policy/design.md#anxious) with
+[PeakEwmaDeadline](../../ingress/load_balancer/design.md#peakewmadeadline). Each recipe is one SweepPoint
+with one server instance on each of two server machines. The first instance (0) is A and the second (1) is B.
+Both use `sleep_constant` and 40 EDF workers. Use 16 clients, 80 requests/s of native Poisson arrivals, a
+120 s traffic phase, a 17,000 ms SLO and a 30,000 ms drain bound. Disable client retries, SLOCancellation,
+heartbeats and the StallWindow. Use `lb_policy = peak_ewma`, `lb_filter = deadline_provisional_rtt`,
+`forward_mode = hedge`, `lb_retry_policy = anxious`, `lb_max_retries = 1`,
+`lb_retry_anxiety_ratio = 0.8` and `lb_retry_late_factor = 0.1`. Use seed 0 for the servers and load generator.
+
+State labels in these recipes are `sprint` (200,000 µs), `fast` (400,000 µs), `slow` (800,000 µs),
+`near` (1,250,000 µs), `crawl` (1,600,000 µs), and `down` (a StalledState).
+The notation `time:state` uses seconds on each server's
+[ScenarioClock](../../server/service_scenario/design.md#scenarioclock). Convert scheduled entries to integer
+milliseconds. Every deterministic change takes place strictly after 30 s and before 90 s, and the state at
+the last entry persists. Each MarkovSchedule starts at `fast` and steps every 1,000 ms. The probabilities below
+specify transitions to other states, with the remainder on the current state. The fixed seed and instance
+streams 0 and 1 make the Markov state sequences repeatable on their respective ScenarioClocks.
+
+| Recipe | A | B | Availability hypothesis |
+|---|---|---|---|
+| `01-stall-recovery-sample` | 0:fast, 42:down, 48:fast | 0:fast | Slow completion samples steer traffic away from A after recovery. |
+| `02-alternating-stalls` | 0:fast, 34:down, 44:fast, 68:down, 75:fast | 0:fast, 48:down, 58:fast, 79:down, 87:fast | Hedges follow handoffs onto the next server to stall. |
+| `03-speed-rank-reversal` | 0:sprint, 54:crawl, 83:fast | 0:crawl, 52:sprint, 85:fast | Stale estimates favor the previously faster server. |
+| `04-gradual-degradation` | 0:fast, 36:slow, 58:crawl, 86:fast | 0:fast | As work accumulates on A, late hedges overload B. |
+| `05-thin-capacity-margin` | 0:fast, 40:near, 84:fast | 0:fast, 44:slow, 72:fast | Hedges consume the margin between 82 requests/s of nominal capacity and 80 requests/s offered. |
+| `06-false-recovery` | 0:fast, 43:down, 54:fast, 55:down, 66:crawl, 84:fast | 0:fast | Brief recovery signals draw traffic back before A can sustain it. |
+| `07-fast-then-stalled` | 0:fast, 32:sprint, 53:down, 68:fast | 0:fast | Favorable measurements concentrate work on A before its abrupt stall. |
+| `08-lockstep-fast-slow` | 0:fast, 36:slow, 46:fast, 56:slow, 66:fast, 76:slow, 86:fast | Same schedule as A | Hedges consume capacity on an equally slow peer, and the filter stays pessimistic after recovery. |
+| `09-independent-speed-flaps` | Markov: fast → slow 0.20, slow → fast 0.35 | Same chain as A, with stream 1 | Changing estimates bounce traffic between servers despite at least 100 requests/s of nominal capacity. |
+| `10-clustered-stalls` | Markov: fast → down 0.06, down → slow 0.25, slow → fast 0.15, slow → down 0.25 | 0:fast | Relapses during recovery compound stale estimates and retry pressure. |
+
+For the lockstep recipe, the difference in first admission times shifts the schedules by the same amount in
+wall-clock time. The [AvailabilityPlot](../result_plotter/design.md#availabilityplot) measures SLO completion
+in send-time windows. The hypotheses describe outcomes to check in later experiments.
+
 ## Argument formatting
 
 ```

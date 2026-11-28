@@ -37,3 +37,4 @@
 | 0.31.0 | 2026-11-27T00:00:00Z | PROGRAM_PARAMS: Ingress `lb_tb_*` (TokenBucketFilter) |
 | 0.32.0 | 2026-11-27T00:00:00Z | PROGRAM_PARAMS: Ingress `lb_bbr_init_cwnd` (BbrFilter) |
 | 0.33.0 | 2026-11-28T00:00:00Z | PROGRAM_PARAMS: load generator `rate_schedule` (RateSchedule) |
+| 0.33.1 | 2026-11-28T02:57:45Z | Specify ten two-server availability benchmark recipes under ScenarioAssignment |
