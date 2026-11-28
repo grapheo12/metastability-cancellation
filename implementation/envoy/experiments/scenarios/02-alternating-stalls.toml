@@ -1,0 +1,68 @@
+# Test whether queued work and hedges follow each handoff onto the next server to stall.
+# Use the runner from the impl/envoy checkout and pass this config by absolute path.
+
+[repo]
+url = "https://github.com/grapheo12/metastability-cancellation.git"
+
+[[machines.server]]
+host = "172.31.30.174"   # A, instance 0
+user = "ubuntu"
+ssh_key = "~/.ssh/id_ed25519_bench"
+data_addr = "172.31.30.174"
+
+[[machines.server]]
+host = "172.31.21.15"   # B, instance 1
+user = "ubuntu"
+ssh_key = "~/.ssh/id_ed25519_bench"
+data_addr = "172.31.21.15"
+
+[machines.client]
+host = "local"
+
+[server]
+listen_port = 8080
+instances = 1   # Per server machine
+workload = "sleep_constant"
+seed = 0
+initial_stall_ms = 0
+n_worker_threads = 40
+queue_discipline = "edf"
+response_bytes = 128
+scenario_by_instance = { "0" = "early_stalls", "1" = "late_stalls" }
+
+[load_gen]
+arrival_rng = "native"
+seed = 0
+num_clients = 16
+global_rate = 80
+request_bytes = 128
+slo_ms = 17000
+duration_s = 120
+n_waiting_requests = 500
+max_retries = 0
+initial_stall_ms = 0
+slo_cancel = false
+drain_timeout_ms = 30000
+
+[ingress]
+forward_mode = "hedge"
+machine = "client"
+listen_port = 9090
+lb_policy = "peak_ewma"
+heartbeat_timeout_ms = 0
+lb_retry_policy = "anxious"
+lb_max_retries = 1
+lb_retry_anxiety_ratio = 0.8
+lb_retry_late_factor = 0.1
+lb_filter = "deadline_provisional_rtt"
+
+[run]
+cooldown_s = 2
+
+[scenarios.early_stalls]
+states = { fast = { service_us = 400000 }, down = { stall = true } }
+schedule = [[0, "fast"], [34000, "down"], [44000, "fast"], [68000, "down"], [75000, "fast"]]
+
+[scenarios.late_stalls]
+states = { fast = { service_us = 400000 }, down = { stall = true } }
+schedule = [[0, "fast"], [48000, "down"], [58000, "fast"], [79000, "down"], [87000, "fast"]]
