@@ -224,3 +224,4 @@ __marimo__/
 
 # BenchmarkRunner output (abstraction/benchmark_runner/config/api.md#run)
 results/
+old_results/
