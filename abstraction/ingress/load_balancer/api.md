@@ -18,6 +18,7 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | `lb_tb_add_inc_frac` | float, `>= 0`, finite | `0.1` | TokenRate `add_inc_const = lb_tb_add_inc_frac × init_r`, added per fast answer, at most once per `lb_tb_slo_ms` ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)) |
 | `lb_tb_min_rate_frac` | float, `0 < x <= 1`, finite | `0.1` | TokenRate floor `r_min = lb_tb_min_rate_frac × init_r` ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)) |
 | `lb_bbr_init_cwnd` | u32, attempts, `>= 4` | `10` | BbrFilter initial Cwnd of every backend (Linux `TCP_INIT_CWND`). Validated always, used only by `lb_filter = bbr` ([design.md#bbrfilter](design.md#bbrfilter)) |
+| `lb_hopeless_drop` | `true` \| `false` | `false` | HopelessDrop: a waiting first attempt whose time left is below every backend's RTprop (BBR's, or the HostRtprop) is answered `503` at once. `true` needs `lb_filter` `deadline_provisional_rtt` or `bbr` ([design.md#hopelessdrop](design.md#hopelessdrop)) |
 | `ewma_beta` | float, `0 <= ewma_beta <= 1` | `0.7` | Weight of the old value in each EwmaLatency update ([design.md#ewmalatency](design.md#ewmalatency)) |
 
 ## Constants
@@ -158,6 +159,13 @@ request answered first: HedgeCancel) or `bbr_on_loss` (it ended without them oth
 DeliveryRateSample, the BbrModel and the AttemptLoss recovery. See [design.md#bbrfilter](design.md#bbrfilter),
 [design.md#deliveryratesample](design.md#deliveryratesample), [design.md#bbrmodel](design.md#bbrmodel) and
 [design.md#attemptloss](design.md#attemptloss).
+
+### `attempt_answered(lb, s: u32, latency_ns: u64, now_ns: u64) -> nothing`
+With `lb_hopeless_drop = true`: an attempt at `s` got its response headers (whatever the status) `latency_ns` after
+its request was sent; updates `s`'s HostRtprop. Called by the Frontend. See [design.md#hostrtprop](design.md#hostrtprop).
+
+### `hopeless(lb, remaining_ns: i64) -> boolean`
+The HopelessDrop test used by `admit_peak` and `scan_peak`. See [design.md#hopelessdrop](design.md#hopelessdrop).
 
 ### `bbr_choose(lb, worker, L, remaining_ns: i64 | none) -> u32 | Dropped`
 With `lb_filter = bbr`, the `choose` of the PeakEwmaDeadline's admission, LbRetry pick and scan: the lowest

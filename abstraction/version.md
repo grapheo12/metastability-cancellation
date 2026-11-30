@@ -254,3 +254,4 @@
 | 0.70.2 | 2026-11-28T00:00:00Z | Child bump: benchmark_runner 0.23.0 (config 0.33.0) |
 | 0.71.0 | 2026-11-28T00:00:00Z | Glossary HopelessDrop. Child bump: ingress 0.20.2 (load_balancer 0.27.0) |
 | 0.71.1 | 2026-11-28T02:57:45Z | Child bump: benchmark_runner 0.23.1 (config 0.33.1) |
+| 0.72.0 | 2026-11-30T00:00:00Z | Glossary HopelessDrop (switch), HostRtprop; `lb_hopeless_drop` row. Child bump: ingress 0.21.0 (load_balancer 0.28.0) |

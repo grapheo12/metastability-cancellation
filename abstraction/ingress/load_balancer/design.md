@@ -731,7 +731,7 @@ retries[w] = list of WaitEntry          # LbRetries that no backend took; never 
 
 function admit_peak(lb, w, request, deadline):        # attempt 0
     if deadline is none: s = choose(...); pending_add(lb, s, request); return Sent(s)
-    if hopeless(lb, deadline - wall_clock_unix_ns()): answer 503 (dropped, filter_dropped += 1); return Dropped   # HopelessDrop (bbr only)
+    if hopeless(lb, deadline - wall_clock_unix_ns()): answer 503 (dropped, filter_dropped += 1); return Dropped   # HopelessDrop (lb_hopeless_drop)
     if wq[w] is not empty: wq[w].push_back(entry); return Wait     # FIFO: never overtakes at admission
     s = choose(lb, deadline - wall_clock_unix_ns(), ...)
     if s is Dropped: wq[w].push_back(entry); return Wait
@@ -1456,21 +1456,8 @@ function bbr_choose(lb, w, L, remaining_ns):       # L after LiveSet, exclude an
     return s
 ```
 
-- **HopelessDrop.** With `lb_filter = bbr`, a first attempt whose time left is below the RTprop of every backend
-  is answered `503` at once, at admission or at the next scan, instead of waiting until its RequestDeadline: no
-  backend could answer it in time even if it were sent now.
-
-```
-function hopeless(lb, remaining_ns):             # false unless lb.filter == bbr
-    if lb.filter != bbr: return false
-    L = the LiveSet (as in choose, without exclude or avoid)
-    if some s in L has lb.bbr[s].min_rtt_ns none: return false    # an unmeasured backend might be fast
-    return remaining_ns < min(lb.bbr[s].min_rtt_ns for s in L)    # i64 against u64 ns; RTprop read under each lock
-```
-
 - **Waiting.** `admit_peak`, `retry_peak` and `scan_peak` of the [PeakEwmaDeadline](#peakewmadeadline) are used
-  with `choose = bbr_choose` and the HopelessDrop above. Refused LbRetries are never dropped (their request's
-  earlier attempt is still running), so `hopeless` applies to first attempts only. A first attempt that no backend allows waits in its worker's FIFO and is
+  with `choose = bbr_choose` (and the [HopelessDrop](#hopelessdrop) when `lb_hopeless_drop = true`). A first attempt that no backend allows waits in its worker's FIFO and is
   answered `503` once its RequestDeadline passes; a refused LbRetry is re-tried at every 10 ms scan, so a paced
   backend is re-checked at most every `FILTER_QUEUE_TICK_MS`.
 - **Inflight is counted at the send.** `bbr_allows` is checked at the pick, but `inflight` grows only in
@@ -1485,15 +1472,6 @@ function hopeless(lb, remaining_ns):             # false unless lb.filter == bbr
 - **Ordering.** The tie-break draw happens only when `T` has more than one backend, after every `bbr_allows`.
 - **pending_add** runs at each pick as under the PeakEwmaDeadline (PeakEwmaCost reads `outstanding`).
 
-Worked example, HopelessDrop (two backends):
-
-| RTprop 0, RTprop 1 | Time left | Dropped | Check |
-|---|---|---|---|
-| 400 ms, 450 ms | 399 ms | yes | 399 < min(400, 450) |
-| 400 ms, 450 ms | 400 ms | no | 400 < 400 is false: waits (it can still be sent) |
-| none, 450 ms | 10 ms | no | backend 0 unmeasured |
-| 400 ms, 450 ms | 3 s | no | waits as before |
-
 Worked example, pacing at 99 req/s after 10 sends (`len_ns = floor(1e9 / 99) = 10101010`):
 
 | `now` | `next_send_ns` before | Allowed | `next_send_ns` after | Check |
@@ -1502,6 +1480,69 @@ Worked example, pacing at 99 req/s after 10 sends (`len_ns = floor(1e9 / 99) = 1
 | 1005 ms | 1010.10101 ms | no | — | 1010.1 > 1005: waits for the next scan |
 | 1020 ms | 1010.10101 ms | yes | 1025.050505 ms | credit 9.89899 ms; 10.10101 − 5.050505 (at most half) |
 | 1020 ms, cwnd 80, `inflight` 80 | 1000 ms | no | — | 80 < 80 is false |
+
+## HostRtprop
+
+The **HostRtprop** of backend `s` is its round-trip time without queueing, kept for the
+[HopelessDrop](#hopelessdrop) when the BbrFilter (which has its own RTprop) is not in use: the rule of BBR's
+`update_min_rtt` ([BbrModel](#bbrmodel)) alone, without PROBE_RTT. One per backend, shared by all Ingress workers,
+under its own lock.
+
+```
+HOST_RTPROP_WINDOW_NS = 10 s                     # MIN_RTT_WINDOW_NS
+rtprop[s] = { min_rtt_ns: u64 or none = none, stamp_ns: u64 = 0, lock }
+
+procedure attempt_answered(lb, s, latency_ns, now):   # every answered attempt at s (response headers, any status)
+    r = rtprop[s]
+    expired = r.min_rtt_ns is not none and now > r.stamp_ns + HOST_RTPROP_WINDOW_NS
+    if r.min_rtt_ns is none or latency_ns < r.min_rtt_ns or expired:
+        r.min_rtt_ns = latency_ns; r.stamp_ns = now
+```
+
+- **Input.** `latency_ns` runs from the attempt's request being sent to its response headers (monotonic ns), as
+  for the BbrFilter's RTT sample. The Frontend reports every answered attempt when `lb_hopeless_drop = true`; an
+  attempt that ends without an answer reports nothing.
+- **Expiry.** Without PROBE_RTT, nothing drains a queue on purpose. After 10 s the next answer replaces the value even
+  if it is higher, so a backend whose service time rose is followed within 10 s plus one answer.
+
+| Answers at (latency) | HostRtprop after | Check |
+|---|---|---|
+| 0.4 s (400 ms) | 400 ms, stamped 0.4 s | first sample |
+| 1 s (450 ms) | 400 ms | 450 > 400, not expired |
+| 2 s (390 ms) | 390 ms, stamped 2 s | lower |
+| 12.1 s (500 ms) | 500 ms, stamped 12.1 s | 12.1 > 2 + 10: expired |
+
+## HopelessDrop
+
+With `lb_hopeless_drop = true` (`lb_filter` `deadline_provisional_rtt` or `bbr`), the **HopelessDrop** answers `503`
+at once, at admission or at the next scan, a first attempt whose time left is below the RTprop of every backend,
+instead of waiting until its RequestDeadline: no backend could answer it in time even if it were sent now.
+
+```
+function rtprop(lb, s):                          # BBR's RTprop under the BbrFilter, the HostRtprop otherwise
+    return lb.bbr[s].min_rtt_ns if lb.filter == bbr else rtprop[s].min_rtt_ns
+
+function hopeless(lb, remaining_ns):
+    if not lb.hopeless_drop: return false
+    L = the LiveSet (as in choose, without exclude or avoid)
+    if some s in L has rtprop(lb, s) none: return false            # an unmeasured backend might be fast
+    return remaining_ns < min(rtprop(lb, s) for s in L)            # i64 against u64 ns; each read under its lock
+```
+
+- **Where.** `admit_peak` checks it before a first attempt would wait, `scan_peak` for every waiting first attempt
+  next to the deadline test ([PeakEwmaDeadline](#peakewmadeadline)). Refused LbRetries are never dropped (their
+  request's earlier attempt is still running), so `hopeless` applies to first attempts only.
+- **Counters.** A HopelessDrop counts in `filter_dropped`, like a drop at the deadline.
+
+Worked example (two backends):
+
+| RTprop 0, RTprop 1 | Time left | Dropped | Check |
+|---|---|---|---|
+| 400 ms, 450 ms | 399 ms | yes | 399 < min(400, 450) |
+| 400 ms, 450 ms | 400 ms | no | 400 < 400 is false: waits (it can still be sent) |
+| none, 450 ms | 10 ms | no | backend 0 unmeasured |
+| 400 ms, 450 ms | 3 s | no | waits as before |
+| 400 ms, 450 ms | 399 ms, `lb_hopeless_drop = false` | no | switched off |
 
 ## PickLog
 

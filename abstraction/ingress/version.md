@@ -66,3 +66,4 @@
 | 0.20.0 | 2026-11-27T00:00:00Z | `lb_filter = bbr` and `lb_bbr_init_cwnd` with its validation. Child bump: load_balancer 0.25.0 |
 | 0.20.1 | 2026-11-28T00:00:00Z | Child bump: load_balancer 0.26.0 (HedgeCancel) |
 | 0.20.2 | 2026-11-28T00:00:00Z | Child bump: load_balancer 0.27.0 (HopelessDrop) |
+| 0.21.0 | 2026-11-30T00:00:00Z | Parameter `lb_hopeless_drop` and its validation. Child bump: load_balancer 0.28.0 |
