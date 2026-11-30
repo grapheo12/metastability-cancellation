@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.27.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -252,6 +252,7 @@ class PeakEwmaDeadlineBbrTest : public PeakEwmaDeadlineTest {
 protected:
   void SetUp() override {
     config_.mutable_bbr()->mutable_init_cwnd()->set_value(4);
+    config_.set_hopeless_drop(true);
     PeakEwmaDeadlineTest::SetUp();
   }
   BbrState& bbr(size_t i) { return hosts_[i]->typedLbPolicyData<PendingRequests>()->bbr(); }
@@ -310,7 +311,7 @@ TEST_F(PeakEwmaDeadlineBbrTest, NoDeadlineIsNeverFiltered) {
   EXPECT_EQ(lb_->chooseHost(&a->context).host, hosts_[0]); // both full, still sent to the cheaper
 }
 
-// Design: abstraction/ingress/load_balancer/design.md#bbradmit
+// Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
 TEST_F(PeakEwmaDeadlineBbrTest, HopelessDropAtAdmission) {
   setHost(0, 100, 0);
   setHost(1, 300, 0);
@@ -343,6 +344,61 @@ TEST_F(PeakEwmaDeadlineBbrTest, LossesFreeTheCwndOnlyDownToInflight) {
   EXPECT_EQ(bbr(0).snapshot().cwnd, 3u);
   auto a = request(4000 * kMs);
   EXPECT_EQ(lb_->chooseHost(&a->context).host, hosts_[1]); // host 0 is still full
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#hostrtprop
+TEST(HostRtpropTest, WorkedExample) {
+  constexpr int64_t kMsNs = 1'000'000;
+  HostRtprop r;
+  EXPECT_FALSE(r.value().has_value());
+  r.sample(400 * kMsNs, 400 * kMsNs);
+  EXPECT_EQ(*r.value(), 400 * kMsNs); // first sample
+  r.sample(450 * kMsNs, 1000 * kMsNs);
+  EXPECT_EQ(*r.value(), 400 * kMsNs); // higher, not expired
+  r.sample(390 * kMsNs, 2000 * kMsNs);
+  EXPECT_EQ(*r.value(), 390 * kMsNs); // lower, stamped 2 s
+  r.sample(500 * kMsNs, 12100 * kMsNs);
+  EXPECT_EQ(*r.value(), 500 * kMsNs); // 12.1 > 2 + 10: expired
+}
+
+// HopelessDrop on the PeakEwmaDeadline (no bbr): the HostRtprop is the RTprop.
+class PeakEwmaDeadlineHopelessTest : public PeakEwmaDeadlineTest {
+protected:
+  void SetUp() override {
+    config_.set_hopeless_drop(true);
+    PeakEwmaDeadlineTest::SetUp();
+  }
+  void measure(size_t i, int64_t rtt_ms) {
+    hosts_[i]->typedLbPolicyData<PendingRequests>()->hostRtprop().sample(rtt_ms * kMs, mono_ns_);
+  }
+};
+
+// Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
+TEST_F(PeakEwmaDeadlineHopelessTest, DropsBelowEveryHostRtprop) {
+  setHost(0, 100, 0);
+  setHost(1, 300, 0);
+  measure(0, 400);
+  auto unmeasured = request(399 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&unmeasured->context).host, hosts_[0]); // host 1 unmeasured: no early drop
+  measure(1, 450);
+  auto doomed = request(399 * kMs);
+  const auto r = lb_->chooseHost(&doomed->context);
+  EXPECT_EQ(r.host, nullptr); // 399 ms < min(400, 450): dropped at once, never queued
+  EXPECT_EQ(r.cancelable, nullptr);
+  EXPECT_EQ(lb_->queueLength(), 0u);
+  auto fits = request(500 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&fits->context).host, hosts_[0]); // 500 >= 400: the RTT test as before
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
+TEST_F(PeakEwmaDeadlineTest, HopelessDropOffByDefault) {
+  setHost(0, 100, 0);
+  setHost(1, 300, 0);
+  for (size_t i = 0; i < 2; ++i) {
+    hosts_[i]->typedLbPolicyData<PendingRequests>()->hostRtprop().sample(400 * kMs, mono_ns_);
+  }
+  auto r = request(399 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&r->context).host, hosts_[0]); // switch off: sent as before
 }
 
 // TokenBucketFilter: slo 4 s, the other parameters at their defaults (init_r 50/s, max_tokens 10).

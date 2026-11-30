@@ -62,6 +62,11 @@ message PeakEwmaDeadline {
   // the testbed_bbr upstream filter reports; a host is kept for a request with a deadline only while its cwnd has
   // room and its pacing rate allows a send now. Waiting is as above.
   Bbr bbr = 7;
+
+  // HopelessDrop (abstraction/ingress/load_balancer/design.md#hopelessdrop): a first attempt whose time left is
+  // below the RTprop of every healthy host (the bbr RTprop with bbr set, else the host's minimum answered-attempt
+  // latency over 10 s, reported by the testbed_bbr upstream filter) is dropped at once instead of at its deadline.
+  bool hopeless_drop = 8;
 }
 
 // The BbrFilter's parameter (the Ingress's lb_bbr_init_cwnd). Every other value is a Linux constant.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Source: abstraction/ingress/design.md (ingress v0.20.2)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.27.0)
+# Source: abstraction/ingress/design.md (ingress v0.21.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
 # Source: abstraction/ingress/frontend/design.md (frontend v0.11.0)
 # Source: abstraction/ingress/retry_policy/design.md (retry_policy v0.8.0)
 # Source: abstraction/ingress/upstream_pool/design.md (upstream_pool v0.1.2)
@@ -111,6 +111,12 @@ def validate(args):
     if not 4 <= cwnd <= 2**32 - 1:
         fail("lb_bbr_init_cwnd must be an integer >= 4")
     args.lb_bbr_init_cwnd = cwnd
+    # HopelessDrop switch: validated always; true needs a filter that waits.
+    if args.lb_hopeless_drop not in ("true", "false"):
+        fail("lb_hopeless_drop must be true or false")
+    args.lb_hopeless_drop = args.lb_hopeless_drop == "true"
+    if args.lb_hopeless_drop and args.lb_filter not in ("deadline_provisional_rtt", "bbr"):
+        fail("lb_hopeless_drop true needs lb_filter deadline_provisional_rtt or bbr")
     if args.lb_retry_policy not in RETRY_POLICIES:
         fail("lb_retry_policy must be one of none, timeout, anxious")
     if args.forward_mode not in ("relay", "hedge"):
@@ -154,6 +160,7 @@ def parse(argv):
     a("--lb_tb_add_inc_frac", default="0.1")
     a("--lb_tb_min_rate_frac", default="0.1")
     a("--lb_bbr_init_cwnd", default="10")
+    a("--lb_hopeless_drop", default="false")
     args = p.parse_args(argv)
     validate(args)
     return args
@@ -179,15 +186,17 @@ def cluster_policy(args):
 
 def upstream_filters(args, backends):
     """The cluster's upstream HTTP filters (per upstream attempt), or [] for none: the TokenBucketFilter's latency
-    reports or the BbrFilter's send/answer/loss reports, the AnxiousTracker's observations, then the codec."""
+    reports or the per-attempt reports of testbed_bbr (BbrFilter send/answer/loss, and the HostRtprop of the
+    HopelessDrop), the AnxiousTracker's observations, then the codec."""
     filters = []
     if args.lb_filter == "token_bucket":
         # Design: abstraction/ingress/load_balancer/design.md#tokenbucketfilter
         filters.append({"name": "envoy.filters.http.testbed_token_bucket", "typed_config": {
             "@type": "type.googleapis.com/envoy.extensions.filters.http.testbed_token_bucket.v3alpha."
                      "TestbedTokenBucket"}})
-    if args.lb_filter == "bbr":
+    if args.lb_filter == "bbr" or args.lb_hopeless_drop:
         # Design: abstraction/ingress/load_balancer/design.md#deliveryratesample
+        # Design: abstraction/ingress/load_balancer/design.md#hostrtprop
         filters.append({"name": "envoy.filters.http.testbed_bbr", "typed_config": {
             "@type": "type.googleapis.com/envoy.extensions.filters.http.testbed_bbr.v3alpha.TestbedBbr"}})
     if anxious(args):
@@ -218,6 +227,12 @@ def bbr_config(args):
         return {}
     # Design: abstraction/ingress/load_balancer/design.md#bbrfilter
     return {"bbr": {"init_cwnd": args.lb_bbr_init_cwnd}}
+
+
+def hopeless_drop_config(args):
+    """The peak_ewma_deadline hopeless_drop field (HopelessDrop), or {} when off."""
+    # Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
+    return {"hopeless_drop": True} if args.lb_hopeless_drop else {}
 
 
 def free_port():
@@ -262,7 +277,8 @@ def envoy_config(args, backends, admin_port, access_log, upstream_log=None):
                              "filter_margin": args.lb_filter_margin,  # FilterMargin gamma
                              # Design: abstraction/ingress/load_balancer/design.md#filterprobe
                              **({"probe_tau": f"{args.lb_probe_tau_ms / 1000:.6f}s"} if args.lb_probe_tau_ms > 0 else {}),
-                             **token_bucket_config(args), **bbr_config(args)}}}]}
+                             **token_bucket_config(args), **bbr_config(args),
+                             **hopeless_drop_config(args)}}}]}
     router = {"name": "envoy.filters.http.router", "typed_config": {
         "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"}}
     if upstream_log is not None:  # one line per upstream attempt (forwards.csv)

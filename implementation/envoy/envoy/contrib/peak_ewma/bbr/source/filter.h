@@ -1,12 +1,13 @@
 #pragma once
 
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.27.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
 // impl/envoy (cancellation testbed): the testbed_bbr upstream filter. One instance per upstream attempt: decodeHeaders
 // (the attempt's request is sent) calls the host's BbrState onSend, encodeHeaders (response headers, whatever the
 // status) onAnswer, and onDestroy without response headers onCancel if another attempt of the request already
 // answered (HedgeCancel), else onLoss (abstraction/ingress/load_balancer/design.md#deliveryratesample, #attemptloss).
 // The answer is marked in the request's filter state, which every attempt's upstream filters share; the winner's
-// response headers pass this filter before the router resets the other attempts.
+// response headers pass this filter before the router resets the other attempts. Every answer also feeds the
+// host's HostRtprop (#hostrtprop), with or without bbr, for the HopelessDrop.
 
 #include <cstdint>
 
@@ -47,7 +48,9 @@ private:
   Random::RandomGenerator& random_;
   Upstream::HostDescriptionConstSharedPtr host_;
   LoadBalancingPolicies::PeakEwma::BbrSendTag tag_;
-  bool sent_{false};     // onSend was called
+  int64_t sent_mono_ns_{0}; // when the attempt's request was sent
+  bool bbr_{false};         // the host's BbrState is initialized (lb_filter = bbr)
+  bool sent_{false};        // the attempt was sent to a host balanced by peak_ewma_deadline
   bool resolved_{false}; // onAnswer or onLoss was called
 };
 

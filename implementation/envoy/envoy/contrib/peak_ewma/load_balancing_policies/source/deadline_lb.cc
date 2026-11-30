@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.27.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -41,6 +41,21 @@ absl::optional<int64_t> PendingRequests::oldest() const {
     return absl::nullopt;
   }
   return *starts_.begin();
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#hostrtprop
+void HostRtprop::sample(int64_t latency_ns, int64_t now_ns) {
+  absl::MutexLock lock(&mu_);
+  const bool expired = min_rtt_ns_.has_value() && now_ns > stamp_ns_ + kWindowNs;
+  if (!min_rtt_ns_.has_value() || latency_ns < *min_rtt_ns_ || expired) {
+    min_rtt_ns_ = latency_ns;
+    stamp_ns_ = now_ns;
+  }
+}
+
+absl::optional<int64_t> HostRtprop::value() const {
+  absl::MutexLock lock(&mu_);
+  return min_rtt_ns_;
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#filterprobe
@@ -130,7 +145,8 @@ PeakEwmaDeadlineLoadBalancer::PeakEwmaDeadlineLoadBalancer(
       probe_tau_ms_(config.has_probe_tau()
                         ? static_cast<double>(DurationUtil::durationToMilliseconds(config.probe_tau()))
                         : 0.0),
-      token_params_(tokenParamsOf(config)), bbr_init_cwnd_(bbrInitCwndOf(config)) {
+      token_params_(tokenParamsOf(config)), bbr_init_cwnd_(bbrInitCwndOf(config)),
+      hopeless_drop_(config.hopeless_drop()) {
   for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
     addPendingDataToHosts(host_set->hosts(), token_params_, bbr_init_cwnd_, monoNowNs());
   }
@@ -416,7 +432,7 @@ PeakEwmaDeadlineLoadBalancer::chooseHost(Upstream::LoadBalancerContext* context)
     }
     return waitAsRetry(context, *deadline);
   }
-  // Design: abstraction/ingress/load_balancer/design.md#bbradmit
+  // Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
   if (hopeless(*deadline - nowUnixNs())) { // HopelessDrop: no backend could answer in time
     trace_.queueEvent("dropped", 0, *deadline - nowUnixNs(), "");
     return {nullptr, std::string(kDroppedDetails)};
@@ -432,9 +448,9 @@ PeakEwmaDeadlineLoadBalancer::chooseHost(Upstream::LoadBalancerContext* context)
   return enqueue(context, *deadline);
 }
 
-// Design: abstraction/ingress/load_balancer/design.md#bbradmit
+// Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
 bool PeakEwmaDeadlineLoadBalancer::hopeless(int64_t remaining_ns) const {
-  if (!bbr_init_cwnd_.has_value()) {
+  if (!hopeless_drop_) {
     return false;
   }
   const auto& host_sets = priority_set_.hostSetsPerPriority();
@@ -444,7 +460,10 @@ bool PeakEwmaDeadlineLoadBalancer::hopeless(int64_t remaining_ns) const {
   int64_t min_rtt = std::numeric_limits<int64_t>::max();
   for (const auto& host : host_sets[0]->healthyHosts()) {
     auto pending = host->typedLbPolicyData<PendingRequests>();
-    const absl::optional<int64_t> rtt = pending.has_value() ? pending->bbr().minRttNs() : absl::nullopt;
+    const absl::optional<int64_t> rtt =
+        !pending.has_value()          ? absl::nullopt
+        : bbr_init_cwnd_.has_value() ? pending->bbr().minRttNs() // BBR's RTprop
+                                      : pending->hostRtprop().value(); // HostRtprop
     if (!rtt.has_value()) {
       return false; // an unmeasured backend might be fast
     }

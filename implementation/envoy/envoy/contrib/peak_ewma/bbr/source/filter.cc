@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.27.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
 #include "contrib/peak_ewma/bbr/source/filter.h"
 
 #include <chrono>
@@ -29,13 +29,17 @@ Http::FilterHeadersStatus BbrAttemptFilter::decodeHeaders(Http::RequestHeaderMap
     return Http::FilterHeadersStatus::Continue;
   }
   auto pending = upstream->upstreamHost()->typedLbPolicyData<PendingRequests>();
-  if (!pending.has_value() || !pending->bbr().initialized()) {
-    return Http::FilterHeadersStatus::Continue; // not balanced by peak_ewma_deadline with bbr
+  if (!pending.has_value()) {
+    return Http::FilterHeadersStatus::Continue; // not balanced by peak_ewma_deadline
   }
   host_ = upstream->upstreamHost(); // this attempt's host
-  tag_ = pending->bbr().onSend(monoNowNs(), [this]() { return random_.random(); });
+  sent_mono_ns_ = monoNowNs();
   sent_ = true;
-  bbrTrace(unixNowNs(), "send", host_->address()->asString(), pending->bbr().snapshot(), 0.0);
+  bbr_ = pending->bbr().initialized();
+  if (bbr_) {
+    tag_ = pending->bbr().onSend(sent_mono_ns_, [this]() { return random_.random(); });
+    bbrTrace(unixNowNs(), "send", host_->address()->asString(), pending->bbr().snapshot(), 0.0);
+  }
   return Http::FilterHeadersStatus::Continue;
 }
 
@@ -54,15 +58,19 @@ Http::FilterHeadersStatus BbrAttemptFilter::encodeHeaders(Http::ResponseHeaderMa
     return Http::FilterHeadersStatus::Continue;
   }
   const int64_t now = monoNowNs();
-  pending->bbr().onAnswer(tag_, now, [this]() { return random_.random(); });
-  bbrTrace(unixNowNs(), "answer", host_->address()->asString(), pending->bbr().snapshot(),
-           static_cast<double>(now - tag_.send_ns) / 1e6);
+  // Design: abstraction/ingress/load_balancer/design.md#hostrtprop
+  pending->hostRtprop().sample(now - sent_mono_ns_, now); // attempt_answered
+  if (bbr_) {
+    pending->bbr().onAnswer(tag_, now, [this]() { return random_.random(); });
+    bbrTrace(unixNowNs(), "answer", host_->address()->asString(), pending->bbr().snapshot(),
+             static_cast<double>(now - tag_.send_ns) / 1e6);
+  }
   return Http::FilterHeadersStatus::Continue;
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#attemptloss
 void BbrAttemptFilter::onDestroy() {
-  if (!sent_ || resolved_) {
+  if (!sent_ || resolved_ || !bbr_) {
     return;
   }
   resolved_ = true; // ended without response headers

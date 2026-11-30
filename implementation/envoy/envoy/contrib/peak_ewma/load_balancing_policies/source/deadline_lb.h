@@ -73,6 +73,20 @@ constexpr absl::string_view kDefaultDeadlineHeader = "x-request-deadline"; // de
 constexpr absl::string_view kDroppedDetails = "deadline_filter_dropped";
 constexpr absl::string_view kPendingFilterStateKey = "envoy.testbed.peak_ewma_deadline.pending";
 
+// HostRtprop: a host's minimum answered-attempt latency, replaced when lower or after 10 s (BBR's RTprop rule
+// without PROBE_RTT); the HopelessDrop's RTprop outside the BbrFilter.
+class HostRtprop {
+public:
+  static constexpr int64_t kWindowNs = 10'000'000'000; // HOST_RTPROP_WINDOW_NS
+  void sample(int64_t latency_ns, int64_t now_ns);
+  absl::optional<int64_t> value() const;
+
+private:
+  mutable absl::Mutex mu_;
+  absl::optional<int64_t> min_rtt_ns_ ABSL_GUARDED_BY(mu_);
+  int64_t stamp_ns_ ABSL_GUARDED_BY(mu_){0};
+};
+
 // Start times (monotonic ns) of the requests pending at one host, shared by all workers' balancers.
 struct PendingRequests : public Upstream::HostLbPolicyData {
   bool receivesOrcaLoadReport() const override { return false; }
@@ -90,6 +104,8 @@ struct PendingRequests : public Upstream::HostLbPolicyData {
   TokenBucket& tokenBucket() { return token_bucket_; }
   // BbrFilter: this host's BbrState (initialized by the balancer when lb_filter = bbr).
   BbrState& bbr() { return bbr_; }
+  // HopelessDrop: this host's HostRtprop (fed by the testbed_bbr upstream filter).
+  HostRtprop& hostRtprop() { return host_rtprop_; }
 
 private:
   mutable absl::Mutex mu_;
@@ -98,6 +114,7 @@ private:
   std::atomic<int64_t> probe_sent_ns_{0};
   TokenBucket token_bucket_;
   BbrState bbr_;
+  HostRtprop host_rtprop_;
 };
 
 // A request's pending entries (one per host handed to it, retries included); removed from the hosts'
@@ -171,8 +188,8 @@ private:
   // context: hosts it asks to avoid (retry host predicates, e.g. previous_hosts) are not kept, unless all are.
   Upstream::HostConstSharedPtr decide(absl::optional<int64_t> remaining_ns, const char* kind,
                                       Upstream::LoadBalancerContext* context);
-  // HopelessDrop (lb_filter = bbr): remaining_ns is below the RTprop of every healthy host (false if any is
-  // unmeasured, and always false without bbr).
+  // HopelessDrop (hopeless_drop set): remaining_ns is below the RTprop of every healthy host (BBR's with bbr, else
+  // the HostRtprop); false if any is unmeasured or the switch is off.
   bool hopeless(int64_t remaining_ns) const;
   Upstream::HostSelectionResponse enqueue(Upstream::LoadBalancerContext* context, int64_t deadline_unix_ns);
   Upstream::HostSelectionResponse waitAsRetry(Upstream::LoadBalancerContext* context, int64_t deadline_unix_ns);
@@ -185,6 +202,7 @@ private:
   const absl::optional<TokenParams> token_params_;
   // BbrFilter initial cwnd; set iff the config has bbr (lb_filter = bbr).
   const absl::optional<uint32_t> bbr_init_cwnd_;
+  const bool hopeless_drop_; // HopelessDrop switch (lb_hopeless_drop)
   std::list<Entry> queue_;         // first attempts waiting (FilterWaitQueue, FIFO)
   std::list<Entry> retry_waiters_; // refused LB retries, re-checked every scan, never dropped
   Event::TimerPtr timer_; // created on the first enqueue, on this worker's dispatcher

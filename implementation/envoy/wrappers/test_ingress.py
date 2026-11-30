@@ -1,5 +1,5 @@
-# Source: abstraction/ingress/design.md (ingress v0.20.2)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.27.0)
+# Source: abstraction/ingress/design.md (ingress v0.21.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
 """Tests of the impl/envoy Ingress wrapper (bin/ingress.py): validation and the generated Envoy config."""
 import io
 import os
@@ -90,6 +90,33 @@ class BbrFlags(unittest.TestCase):
             "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["http_filters"]]
         self.assertEqual(names, ["envoy.filters.http.testbed_bbr", "envoy.filters.http.testbed_anxious",
                                  "envoy.filters.http.upstream_codec"])
+
+
+class HopelessDropFlag(unittest.TestCase):
+    # Design: abstraction/ingress/design.md#configuration-validation
+    def test_validation(self):
+        self.assertFalse(ingress.parse(BASE + ["--lb_filter", "deadline_provisional_rtt"]).lb_hopeless_drop)
+        self.assertEqual(error_of(BASE + ["--lb_hopeless_drop", "yes"]), "lb_hopeless_drop must be true or false")
+        self.assertEqual(error_of(BASE + ["--lb_filter", "token_bucket", "--lb_tb_slo_ms", "4000",
+                                          "--lb_hopeless_drop", "true"]),
+                         "lb_hopeless_drop true needs lb_filter deadline_provisional_rtt or bbr")
+        self.assertIsNone(error_of(BASE + ["--lb_filter", "bbr", "--lb_hopeless_drop", "true"]))
+
+    # Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
+    def test_envoy_config(self):
+        args = ingress.parse(BASE + ["--lb_filter", "deadline_provisional_rtt", "--lb_hopeless_drop", "true"])
+        cluster = ingress.envoy_config(args, args.backends.split(","), 9901, "/dev/null")["static_resources"][
+            "clusters"][0]
+        tc = cluster["load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]
+        self.assertTrue(tc["hopeless_drop"])
+        self.assertNotIn("bbr", tc)
+        names = [f["name"] for f in cluster["typed_extension_protocol_options"][
+            "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["http_filters"]]
+        self.assertEqual(names, ["envoy.filters.http.testbed_bbr", "envoy.filters.http.upstream_codec"])
+        off = ingress.parse(BASE + ["--lb_filter", "deadline_provisional_rtt"])
+        c2 = ingress.envoy_config(off, off.backends.split(","), 9901, "/dev/null")["static_resources"]["clusters"][0]
+        self.assertNotIn("hopeless_drop", c2["load_balancing_policy"]["policies"][0]["typed_extension_config"][
+            "typed_config"])
 
 
 if __name__ == "__main__":
