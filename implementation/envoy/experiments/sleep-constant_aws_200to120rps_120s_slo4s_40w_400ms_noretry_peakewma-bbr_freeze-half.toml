@@ -65,6 +65,7 @@ lb_retry_policy = "none"  # no LB retries
 lb_max_retries = 0
 lb_filter = "bbr"  # BbrFilter
 lb_bbr_init_cwnd = 10  # Linux TCP_INIT_CWND
+lb_hopeless_drop = true  # HopelessDrop (abstraction/ingress/load_balancer/design.md#hopelessdrop)
 
 [run]
 sweep_order = []

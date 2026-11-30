@@ -67,6 +67,7 @@ lb_retry_anxiety_ratio = 0.8  # alpha
 lb_retry_late_factor = 0.1    # beta
 lb_filter = "bbr"  # BbrFilter
 lb_bbr_init_cwnd = 10  # Linux TCP_INIT_CWND
+lb_hopeless_drop = true  # HopelessDrop (abstraction/ingress/load_balancer/design.md#hopelessdrop)
 
 [run]
 sweep_order = []
