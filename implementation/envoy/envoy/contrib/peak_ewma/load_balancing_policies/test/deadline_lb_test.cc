@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.34.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.35.0)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -812,6 +812,33 @@ TEST_F(PeakEwmaDeadlineOracleTest, OracleHopelessNeverDropsWhenAllAreStalled) {
   expectTimer();
   auto r = request(10 * kMs);
   EXPECT_NE(lb_->chooseHost(&r->context).cancelable, nullptr); // waits
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, OracleFitStallsTheQueueRatherThanSendLate) {
+  configure(400000, 1600000, 10, /*edf=*/true); // A fast, B crawls
+  auto a = request(3000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&a->context).host, hosts_[0]); // least estimate
+  auto b = request(3000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&b->context).host, hosts_[1]); // A paced; 1.6 <= 3
+  Event::MockTimer* timer = expectTimer();
+  advance(160);                     // B's slot is open again, A's too
+  oracle(0).commit(mono_ns_);       // A just took another request: paced for 40 ms
+  auto tight = request(1000 * kMs); // fits only A
+  auto behind = request(3000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&tight->context).host, nullptr); // B does not fit: waits for A
+  EXPECT_EQ(lb_->chooseHost(&behind->context).host, nullptr); // behind the head (EDF)
+  EXPECT_CALL(tight->context, onAsyncHostSelection(_, _)).Times(0);
+  EXPECT_CALL(behind->context, onAsyncHostSelection(_, _)).Times(0);
+  timer->invokeCallback(); // still paced: the queue stalls although B is free
+  EXPECT_EQ(lb_->oracleQueueLength(), 2u);
+  testing::Mock::VerifyAndClearExpectations(&tight->context);
+  testing::Mock::VerifyAndClearExpectations(&behind->context);
+  advance(40);
+  expectSent(*tight, 0);
+  expectSent(*behind, 1); // next in order; B fits it
+  timer->invokeCallback();
+  EXPECT_EQ(lb_->oracleQueueLength(), 0u);
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#oraclefilter

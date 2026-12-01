@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.34.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.35.0)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -972,7 +972,9 @@ PeakEwmaDeadlineLoadBalancer::oraclePick(Upstream::LoadBalancerContext* context,
       continue;
     }
     estimate[i] = pending->oracle().estimate(now_mono);
-    eligible[i] = !excluded[i] && pending->oracle().eligible(now_mono);
+    // OracleFit: only where the estimate fits in the time left (no deadline: int64 max, always fits).
+    eligible[i] = !excluded[i] && pending->oracle().eligible(now_mono) &&
+                  estimate[i] * 1e9 <= static_cast<double>(remaining_ns);
     if (!eligible[i]) {
       continue;
     }
