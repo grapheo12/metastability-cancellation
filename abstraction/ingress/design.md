@@ -86,8 +86,8 @@ function validate(params):
     0 < lb_tb_min_rate_frac <= 1                             else error "lb_tb_min_rate_frac must be a number in (0, 1]"     # default 0.1
     lb_bbr_init_cwnd is an integer in 4 ..= 2^32-1           else error "lb_bbr_init_cwnd must be an integer >= 4"          # default 10
     lb_hopeless_drop is exactly "true" or "false"            else error "lb_hopeless_drop must be true or false"           # default false
-    if lb_hopeless_drop: lb_filter in {deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, bbr}
-                                                             else error "lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe or bbr"
+    if lb_hopeless_drop: lb_filter in {deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, bbr, oracle}
+                                                             else error "lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, bbr or oracle"
     if lb_filter == oracle:                                  # OracleFilter (load_balancer/design.md#oraclefilter)
         lb_oracle_scenarios, lb_oracle_seed and lb_oracle_workers are given
                                                              else error "lb_filter oracle needs <parameter>"
@@ -97,7 +97,8 @@ function validate(params):
         lb_oracle_seed parses as u64                         else error "lb_oracle_seed must be a u64"
         lb_oracle_workers is len(backends) integers in 1 ..= 2^32-1, comma-separated
                                                              else error "lb_oracle_workers must have one integer >= 1 per backend"
-    else: none of lb_oracle_scenarios, lb_oracle_seed, lb_oracle_workers is given
+        lb_oracle_queue in {fifo, edf}                       else error "lb_oracle_queue must be fifo or edf"   # default fifo
+    else: none of lb_oracle_scenarios, lb_oracle_seed, lb_oracle_workers, lb_oracle_queue is given
                                                              else error "<parameter> needs lb_filter oracle"
     lb_retry_late_factor >= 0 and finite                     else error             # default 10
     return IngressConfig(..., duration_ns = round(duration_s * 1e9) if cancel_rate > 0,

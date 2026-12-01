@@ -1544,6 +1544,8 @@ function hopeless(lb, remaining_ns):
     return remaining_ns < min(rtprop(lb, s) for s in L)            # i64 against u64 ns; each read under its lock
 ```
 
+- **Under the OracleFilter** the HopelessDrop is the [OracleHopeless](#oraclefilter): known service times in place of
+  the RTprop.
 - **ProbeRttSkip.** Under the BbrFilter, a backend in PROBE_RTT does not count: BBR enters PROBE_RTT in the same
   update that replaces an expired RTprop with the next sample ([BbrModel](#bbrmodel)), and that sample may carry a
   whole queue (seconds). Counting it could make every request hopeless; then nothing is sent, PROBE_RTT never sees
@@ -1764,8 +1766,11 @@ and each server's worker count `k`. It knows each server's service time at every
 [ScenarioMirror](#scenariomirror). It is a validation reference (an upper bound on what estimation can achieve), not a
 deployable policy: real servers do not publish their future.
 
-- **One queue.** Every request, first attempt or LbRetry, waits in one FIFO **OracleQueue** and is sent only from it.
+- **One queue.** Every request, first attempt or LbRetry, waits in one **OracleQueue** and is sent only from it.
   The Ingress runs a single worker under this filter (`ORACLE_WORKERS = 1`), so there is one balancer and one queue.
+  Its order is `lb_oracle_queue`: `fifo` (default, arrival order) or `edf` (**OracleEdf**: earliest RequestDeadline
+  first, ties in arrival order, no RequestDeadline last). An LbRetry keeps its request's RequestDeadline, so under
+  `edf` it goes ahead of the first attempts that arrived after its request.
 - **Gate.** A server with `inflight >= k` is never sent anything. `inflight` counts this Ingress's attempts in
   progress at the server, from the pick to the answer or the end of the attempt.
 - **Pacing.** A server is eligible only if nothing was sent to it in the last `service_ns / k`, its current service
@@ -1800,6 +1805,7 @@ function oracle_eligible(s, now):
 
 procedure oracle_admit(lb, request, now):   # admit_peak and retry_peak under this filter
     if request is a first attempt and its RequestDeadline has passed: answer 503 (filter_dropped); return
+    if request is a first attempt and oracle_hopeless(lb, remaining_ns, now): answer 503 (filter_dropped); return
     if the OracleQueue has no head (see oracle_try) and the pick below finds a server for request: send it; return
     append request to the OracleQueue                       # older entries are sent by the scan, in order
 
@@ -1807,7 +1813,10 @@ procedure oracle_try(lb, now):        # each scan tick
     loop:
         remove every gone entry (its client request has ended) from the OracleQueue
         answer 503 (filter_dropped) and remove every first attempt whose RequestDeadline has passed
-        head = the oldest entry that is not an LbRetry whose RequestDeadline has passed   # FIFO
+            or for which oracle_hopeless(lb, remaining_ns, now) holds                  # OracleHopeless
+        H = the entries that are not an LbRetry whose RequestDeadline has passed
+        head = the oldest entry of H                    if lb.oracle_queue == fifo
+               the entry of H with the least (RequestDeadline, arrival), none last   if lb.oracle_queue == edf
         if head is none: return
         C = the LiveSet without the backends head's request already tried (RetryElsewhere),
             or the whole LiveSet if that leaves none
@@ -1819,10 +1828,21 @@ procedure oracle_try(lb, now):        # each scan tick
         o.inflight = o.inflight + 1; o.last_send_ns = now
         remove head; pick best for it (PendingStart, LastSentTime as in pending_add)
 
+function oracle_hopeless(lb, remaining_ns, now):   # OracleHopeless; false unless lb_hopeless_drop
+    if not lb.hopeless_drop or remaining_ns is none: return false
+    D = [service_ns(mirror_state(orc[s].mirror, now)) for s in the LiveSet]   # +infinity for a stalled server
+    if every d in D is +infinity: return false             # all stalled: a stall may end in time
+    return remaining_ns < min(D)                            # no server could serve it in time, even with a free worker
+
 procedure oracle_on_end(s):           # the attempt at s answered (response headers) or ended without an answer
     orc[s].inflight = orc[s].inflight - 1                    # never below 0
 ```
 
+- **OracleHopeless.** With `lb_hopeless_drop = true`, the OracleFilter's HopelessDrop uses what it knows instead of
+  an RTprop: a first attempt whose time left is below the shortest current service time of the servers not stalled is
+  answered `503` at admission or at the next tick, wherever it waits in the queue. It ignores the queue wait, the
+  gate and pacing, so it drops only what no server could serve in time even if sent now; a request can still finish
+  late after waiting for a worker or behind the head. LbRetries are never dropped, as in [HopelessDrop](#hopelessdrop).
 - **Head-of-line.** Only the head is sent. A retry whose RequestDeadline has passed is skipped, not removed: an LbRetry
   is never failed while its request's first attempt runs, and it leaves the queue when its request ends.
 - **Requests without a RequestDeadline** wait in the same queue and are never dropped.
@@ -1834,8 +1854,8 @@ procedure oracle_on_end(s):           # the attempt at s answered (response head
   at its answer, at its end without one, or at the end of its request if it never reached the backend.
 - **What the server still does on its own.** A cancelled attempt (HedgeCancel) may keep a worker busy until the
   server's next cancellation check, after `oracle_on_end`; the OracleFilter does not model it.
-- **Not used.** FilterMargin, FilterProbe, HopelessDrop and the PeakEwmaCost play no part; `lb_hopeless_drop = true`
-  is rejected with it.
+- **Not used.** FilterMargin, FilterProbe and the PeakEwmaCost play no part; HopelessDrop is the OracleHopeless
+  above.
 
 Worked example, one server, `k = 10`, ScenarioSchedule `[[0, fast (400 ms)], [60 s, down], [80 s, crawl (1.6 s)]]`,
 armed at `t = 0`:
@@ -1851,6 +1871,22 @@ armed at `t = 0`:
 
 Two servers both eligible at `t = 1 s`, A fast (0.4 s), B crawl (1.6 s): the head goes to A. Both fast: to the lower
 index.
+
+OracleHopeless (`lb_hopeless_drop = true`) and OracleEdf, two servers:
+
+| A, B now | Time left | Dropped | Check |
+|---|---|---|---|
+| fast (0.4 s), fast (0.4 s) | 399 ms | yes | `399 < 400` |
+| fast, fast | 400 ms | no | `400 < 400` is false |
+| down, crawl (1.6 s) | 1.5 s | yes | A is stalled; `1.5 < 1.6` |
+| down, down | 10 ms | no | all stalled |
+| fast, fast | 10 ms, an LbRetry | no | retries are never dropped |
+
+| Queue (arrival order: kind, RequestDeadline) | `fifo` head | `edf` head |
+|---|---|---|
+| first 5 s, first 6 s, retry 3 s | first 5 s | retry 3 s |
+| first 5 s, retry 3 s (passed), first 6 s | first 5 s | first 5 s (the late retry is skipped) |
+| first none, first 6 s | first none | first 6 s |
 
 ## ScenarioMirror
 

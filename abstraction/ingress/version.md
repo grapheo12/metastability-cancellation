@@ -72,3 +72,4 @@
 | 0.23.0 | 2026-12-01T00:00:00Z | `lb_filter` value `queue_rtprop_probe` (OptionalValue, needs `lb_policy = peak_ewma`); `lb_hopeless_drop` also with it. Child bump: load_balancer 0.31.0 |
 | 0.24.0 | 2026-12-01T00:00:00Z | `lb_filter` value `oracle` and parameters `lb_oracle_scenarios`, `lb_oracle_seed`, `lb_oracle_workers` with their validation. Child bump: load_balancer 0.32.0 |
 | 0.24.1 | 2026-12-01T00:00:00Z | Child bump: load_balancer 0.32.1 |
+| 0.25.0 | 2026-12-01T00:00:00Z | Parameter `lb_oracle_queue`; `lb_hopeless_drop` also with `oracle`. Child bump: load_balancer 0.33.0 |
