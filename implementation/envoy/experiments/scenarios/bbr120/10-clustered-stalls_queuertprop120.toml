@@ -1,0 +1,72 @@
+# QueueRtpropFilter at 120 req/s (4 s SLO, HopelessDrop) on the clustered stalls recipe (10-clustered-stalls.toml): the BBR run of the same recipe
+# (10-clustered-stalls_bbr120.toml) with BBR replaced by its estimates alone: keep a backend when (q_max + 1) x HostRtprop <= time
+# left. One of the two recipes most likely to collapse under BBR. Only global_rate, slo_ms and the filter differ from the recipe.
+# Test whether relapses during slow recovery compound stale estimates and retry pressure.
+# Use the runner from the impl/envoy checkout and pass this config by absolute path.
+
+[repo]
+url = "https://github.com/grapheo12/metastability-cancellation.git"
+
+[[machines.server]]
+host = "172.31.30.174"   # A, instance 0
+user = "ubuntu"
+ssh_key = "~/.ssh/id_ed25519_bench"
+data_addr = "172.31.30.174"
+
+[[machines.server]]
+host = "172.31.21.15"   # B, instance 1
+user = "ubuntu"
+ssh_key = "~/.ssh/id_ed25519_bench"
+data_addr = "172.31.21.15"
+
+[machines.client]
+host = "local"
+
+[server]
+listen_port = 8080
+instances = 1   # Per server machine
+workload = "sleep_constant"
+seed = 0
+initial_stall_ms = 0
+n_worker_threads = 40
+queue_discipline = "edf"
+response_bytes = 128
+scenario_by_instance = { "0" = "clustered_stalls", "1" = "steady_fast" }
+
+[load_gen]
+arrival_rng = "native"
+seed = 0
+num_clients = 16
+global_rate = 120
+request_bytes = 128
+slo_ms = 4000
+duration_s = 120
+n_waiting_requests = 500
+max_retries = 0
+initial_stall_ms = 0
+slo_cancel = false
+drain_timeout_ms = 30000
+
+[ingress]
+forward_mode = "hedge"
+machine = "client"
+listen_port = 9090
+lb_policy = "peak_ewma"
+heartbeat_timeout_ms = 0
+lb_retry_policy = "anxious"
+lb_max_retries = 1
+lb_retry_anxiety_ratio = 0.8
+lb_retry_late_factor = 0.1
+lb_filter = "queue_rtprop"  # QueueRtpropFilter (abstraction/ingress/load_balancer/design.md#queuertpropfilter)
+lb_hopeless_drop = true  # HopelessDrop
+
+[run]
+cooldown_s = 2
+
+[scenarios.clustered_stalls]
+states = { fast = { service_us = 400000 }, down = { stall = true }, slow = { service_us = 800000 } }
+markov = { initial = "fast", step_ms = 1000, p = { fast = { fast = 0.94, down = 0.06 }, down = { down = 0.75, slow = 0.25 }, slow = { fast = 0.15, down = 0.25, slow = 0.6 } } }
+
+[scenarios.steady_fast]
+states = { fast = { service_us = 400000 } }
+schedule = [[0, "fast"]]
