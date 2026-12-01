@@ -1775,6 +1775,7 @@ deployable policy: real servers do not publish their future.
 
 ```
 ORACLE_WORKERS = 1                    # Ingress workers under lb_filter = oracle
+ORACLE_TICK_MS = 1                    # scan tick of the OracleQueue (in place of FILTER_QUEUE_TICK_MS)
 orc[s] = { mirror: ScenarioMirror, k: u32, inflight: u32 = 0, last_send_ns: u64 or none = none }   # per backend
 
 function service_ns(state):           # u64 ns, or +infinity for a stall
@@ -1797,11 +1798,15 @@ function oracle_eligible(s, now):
     gap_ns = d div o.k                                       # u64 floor: 1 / (k × current_service_rate)
     return o.last_send_ns is none or now - o.last_send_ns >= gap_ns
 
-procedure oracle_try(lb, now):        # at each admission and each scan tick
+procedure oracle_admit(lb, request, now):   # admit_peak and retry_peak under this filter
+    if request is a first attempt and its RequestDeadline has passed: answer 503 (filter_dropped); return
+    if the OracleQueue has no head (see oracle_try) and the pick below finds a server for request: send it; return
+    append request to the OracleQueue                       # older entries are sent by the scan, in order
+
+procedure oracle_try(lb, now):        # each scan tick
     loop:
         remove every gone entry (its client request has ended) from the OracleQueue
-        while the oldest entry is a first attempt whose RequestDeadline has passed:
-            answer it 503 (filter_dropped) and remove it
+        answer 503 (filter_dropped) and remove every first attempt whose RequestDeadline has passed
         head = the oldest entry that is not an LbRetry whose RequestDeadline has passed   # FIFO
         if head is none: return
         C = the LiveSet without the backends head's request already tried (RetryElsewhere),
@@ -1821,8 +1826,9 @@ procedure oracle_on_end(s):           # the attempt at s answered (response head
 - **Head-of-line.** Only the head is sent. A retry whose RequestDeadline has passed is skipped, not removed: an LbRetry
   is never failed while its request's first attempt runs, and it leaves the queue when its request ends.
 - **Requests without a RequestDeadline** wait in the same queue and are never dropped.
-- **When it runs.** `admit_peak` and `retry_peak` append the request and call `oracle_try`; `scan_peak` calls it every
-  `FILTER_QUEUE_TICK_MS`. A pacing gap is honoured to the tick.
+- **When it runs.** `admit_peak` and `retry_peak` run `oracle_admit`: a new request is sent at once only when nothing
+  waits ahead of it; `scan_peak` runs `oracle_try` every `ORACLE_TICK_MS`. A pacing gap is honoured to the tick. Sends
+  of waiting entries never happen inside another request's admission.
 - **Inflight accounting.** `inflight` rises at the pick, not at the send, so two picks in one `oracle_try` see each
   other. It falls in `oracle_on_end`, called by the Frontend for every attempt that was picked under this filter, once:
   at its answer, at its end without one, or at the end of its request if it never reached the backend.

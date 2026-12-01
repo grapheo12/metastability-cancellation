@@ -33,6 +33,7 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | `DEADLINE_FILTER_MISS` | `0.01` | `1 - DEADLINE_FILTER_CONFIDENCE`: the largest allowed late probability |
 | `QUEUE_WINDOW_ROUNDS` | `10` | Rounds over which the QueueRtpropFilter takes the largest QueueWaves ([design.md#queuertpropfilter](design.md#queuertpropfilter)) |
 | `ORACLE_WORKERS` | `1` | Ingress workers under `lb_filter = oracle`: one balancer, one OracleQueue ([design.md#oraclefilter](design.md#oraclefilter)) |
+| `ORACLE_TICK_MS` | `1` | The OracleQueue's scan tick, in place of `FILTER_QUEUE_TICK_MS` ([design.md#oraclefilter](design.md#oraclefilter)) |
 | `PEAK_EWMA_DECAY_MS` | `10_000` | `tau` of the PeakEwmaRtt's time-based weight ([design.md#peakewmartt](design.md#peakewmartt)) |
 | `PEAK_EWMA_AGGREGATION_MS` | `100` | New RTT samples are folded at most this often per Ingress worker |
 | `PEAK_EWMA_MAX_SAMPLES` | `1_000` | RTT samples kept per backend between two folds |
@@ -195,8 +196,9 @@ The CleanRtprop of `s`: its smallest CleanSample latency, or none when it has no
 
 ### `oracle_try(lb, now_ns: u64) -> nothing`, `oracle_on_end(lb, s: u32) -> nothing`
 With `lb_filter = oracle`: `oracle_try` sends the head of the OracleQueue to the eligible backend with the least
-OracleEstimate, repeatedly, until the queue is empty or no backend is eligible; `admit_peak` and `retry_peak` append
-to the queue and call it, `scan_peak` calls it every tick. The Frontend calls `oracle_on_end` once per attempt picked
+OracleEstimate, repeatedly, until the queue is empty or no backend is eligible; `scan_peak` calls it every
+`ORACLE_TICK_MS`. `admit_peak` and `retry_peak` send a new request at once only when nothing waits ahead of it,
+else append it (`oracle_admit`). The Frontend calls `oracle_on_end` once per attempt picked
 under this filter, when it answers, ends without an answer, or its request ends before it was sent. See
 [design.md#oraclefilter](design.md#oraclefilter).
 
