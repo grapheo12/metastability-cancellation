@@ -7,8 +7,10 @@ Runs on the operator machine, in the operator's repository.
 ```
 function source_pin(repo_url):
     branch = current branch name                                # detached HEAD -> PinError
-    if branch does not start with "impl/": PinError("check out an impl/<lang> branch")
-    lang = branch without "impl/"
+    if branch starts with "impl/": lang = branch without "impl/"
+    else if branch starts with "validation/" and the rest contains "-":                 # ValidationBranch
+        lang = the rest up to its first "-"                     # validation/envoy-god -> envoy
+    else: PinError("check out an impl/<lang> branch")
     if any tracked file is modified or staged: PinError("commit your changes first")   # untracked files are ignored
     commit = full HEAD commit id
     remote = commit id of refs/heads/<branch> at repo_url (ls-remote)
@@ -18,6 +20,17 @@ function source_pin(repo_url):
     if manifest.lang != lang: PinError("manifest lang mismatch")
     return SourcePin(repo_url, branch, lang, commit, manifest)
 ```
+
+A **ValidationBranch** `validation/<lang>-<name>` is a fork of `impl/<lang>` that carries an experiment of its own
+(for example `validation/envoy-god`, the OracleFilter). It is pinned like `impl/<lang>`: the same BuildManifest, the
+same machines' build, at its own branch and commit.
+
+| Branch | Pinned language | Check |
+|---|---|---|
+| `impl/envoy` | `envoy` | |
+| `validation/envoy-god` | `envoy` | up to the first `-` |
+| `validation/go` | — | PinError: no `-` |
+| `main` | — | PinError |
 
 Reading the manifest from the operator's working tree is safe, because the tree is clean and at `commit`, so the
 file is the same one the machines will check out.

@@ -263,3 +263,4 @@
 | 0.76.0 | 2026-12-01T00:00:00Z | Glossary OracleFilter, OracleEstimate, OracleQueue, ScenarioMirror; `lb_filter` value `oracle` and its parameters. Child bump: ingress 0.24.0 (load_balancer 0.32.0) |
 | 0.76.1 | 2026-12-01T00:00:00Z | Child bump: benchmark_runner 0.26.0 (config 0.35.0, OracleArgs) |
 | 0.76.2 | 2026-12-01T00:00:00Z | Child bump: ingress 0.24.1 (load_balancer 0.32.1) |
+| 0.76.3 | 2026-12-01T00:00:00Z | Child bump: benchmark_runner 0.27.0 (remote_setup 0.5.0, ValidationBranch) |
