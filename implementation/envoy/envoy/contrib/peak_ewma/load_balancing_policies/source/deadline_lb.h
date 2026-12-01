@@ -266,10 +266,13 @@ private:
   // OracleFilter (abstraction/ingress/load_balancer/design.md#oraclefilter): admission, oracle_try, the pick.
   Upstream::HostSelectionResponse oracleChoose(Upstream::LoadBalancerContext* context);
   void oracleTry();
-  bool oracleHasHead(int64_t now_unix_ns) const;
+  // A head waits: a first attempt, or an LbRetry neither late nor bypassed (RetryBypass).
+  bool oracleHasHead(int64_t now_unix_ns);
   // OracleHopeless: with hopeless_drop, remaining_ns is below the least current service time of the hosts not stalled.
   bool oracleHopeless(int64_t remaining_ns);
-  Upstream::HostConstSharedPtr oraclePick(Upstream::LoadBalancerContext* context, int64_t remaining_ns);
+  // pick(e); with commit, inflight and last send are taken on the chosen host and the pick is traced.
+  Upstream::HostConstSharedPtr oraclePick(Upstream::LoadBalancerContext* context, int64_t remaining_ns,
+                                          bool commit = true);
 
   const Http::LowerCaseString deadline_header_;
   const std::chrono::milliseconds queue_tick_;

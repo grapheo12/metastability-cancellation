@@ -1,6 +1,6 @@
 #pragma once
 
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.34.0)
 // validation/envoy-god (cancellation testbed): the OracleFilter's per-host state. A ScenarioMirror replays a server's
 // ServiceScenario (abstraction/server/service_scenario/design.md) on a clock armed at the Ingress's first send to it,
 // with the same seed and stream, so its MarkovSchedule draws are the server's. Pure logic: times are passed in.

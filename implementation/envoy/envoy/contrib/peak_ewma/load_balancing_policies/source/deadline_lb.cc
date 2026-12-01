@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.34.0)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -809,9 +809,12 @@ void PeakEwmaDeadlineLoadBalancer::scan() {
 }
 
 // True if some waiting entry can be the OracleQueue's head: not gone, and not an LbRetry past its deadline.
-bool PeakEwmaDeadlineLoadBalancer::oracleHasHead(int64_t now_unix_ns) const {
+bool PeakEwmaDeadlineLoadBalancer::oracleHasHead(int64_t now_unix_ns) {
   for (const auto& e : oracle_queue_) {
-    if (!*e.gone && !(e.retry && e.deadline_unix_ns - now_unix_ns <= 0)) {
+    if (*e.gone || (e.retry && e.deadline_unix_ns - now_unix_ns <= 0)) {
+      continue;
+    }
+    if (!e.retry || oraclePick(e.context, e.deadline_unix_ns - now_unix_ns, /*commit=*/false) != nullptr) {
       return true;
     }
   }
@@ -878,26 +881,30 @@ void PeakEwmaDeadlineLoadBalancer::oracleTry() {
       }
       ++it;
     }
-    auto head = oracle_queue_.end();
+    // Queue order: arrival (FIFO), or OracleEdf: the earliest deadline, ties in arrival order (none: int64 max).
+    std::vector<std::list<Entry>::iterator> order;
     for (auto e = oracle_queue_.begin(); e != oracle_queue_.end(); ++e) {
+      order.push_back(e);
+    }
+    if (oracle_edf_) {
+      std::stable_sort(order.begin(), order.end(),
+                       [](const auto& a, const auto& b) { return a->deadline_unix_ns < b->deadline_unix_ns; });
+    }
+    auto head = oracle_queue_.end();
+    Upstream::HostConstSharedPtr host;
+    for (const auto& e : order) {
       if (e->retry && e->deadline_unix_ns - now <= 0) {
         continue; // a late LbRetry is skipped, never failed
       }
-      if (head == oracle_queue_.end()) {
-        head = e; // FIFO: the oldest
-        if (!oracle_edf_) {
-          break;
-        }
-      } else if (e->deadline_unix_ns < head->deadline_unix_ns) {
-        head = e; // OracleEdf: the earliest deadline, ties in arrival order (none: int64 max, last)
+      host = oraclePick(e->context, e->deadline_unix_ns - now);
+      if (host == nullptr && e->retry) {
+        continue; // RetryBypass: no eligible server may take it; it does not block the queue
       }
+      head = e;
+      break;
     }
-    if (head == oracle_queue_.end()) {
-      return;
-    }
-    Upstream::HostConstSharedPtr host = oraclePick(head->context, head->deadline_unix_ns - now);
-    if (host == nullptr) {
-      return; // head-of-line: everything waits
+    if (head == oracle_queue_.end() || host == nullptr) {
+      return; // empty, or head-of-line: everything behind a first attempt waits
     }
     Upstream::LoadBalancerContext* context = head->context;
     const bool retry = head->retry;
@@ -937,7 +944,8 @@ bool PeakEwmaDeadlineLoadBalancer::oracleHopeless(int64_t remaining_ns) {
 // one with the least OracleEstimate, ties to the lowest backend index; commits inflight and last_send.
 Upstream::HostConstSharedPtr
 // Design: abstraction/ingress/load_balancer/design.md#oraclefilter
-PeakEwmaDeadlineLoadBalancer::oraclePick(Upstream::LoadBalancerContext* context, int64_t remaining_ns) {
+PeakEwmaDeadlineLoadBalancer::oraclePick(Upstream::LoadBalancerContext* context, int64_t remaining_ns,
+                                         bool commit) {
   const auto& host_sets = priority_set_.hostSetsPerPriority();
   if (host_sets.empty() || host_sets[0]->healthyHosts().empty()) {
     return nullptr;
@@ -977,6 +985,9 @@ PeakEwmaDeadlineLoadBalancer::oraclePick(Upstream::LoadBalancerContext* context,
   }
   if (chosen == hosts.size()) {
     return nullptr;
+  }
+  if (!commit) {
+    return hosts[chosen];
   }
   hosts[chosen]->typedLbPolicyData<PendingRequests>()->oracle().commit(now_mono);
   if (trace_.enabled()) { // only picks are traced (a refused head is re-tried every tick)

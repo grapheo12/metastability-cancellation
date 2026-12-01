@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.34.0)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -763,6 +763,26 @@ TEST_F(PeakEwmaDeadlineOracleTest, EdfSendsTheRetryFirst) {
   EXPECT_CALL(first6->context, onAsyncHostSelection(_, _)).Times(0);
   timer->invokeCallback();
   EXPECT_EQ(lb_->oracleQueueLength(), 2u);
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, RetryWithNoEligibleServerIsBypassed) {
+  configure(0, 400000, 10, /*edf=*/true); // A stalled, B fast
+  auto a = request(9000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&a->context).host, hosts_[1]);
+  Event::MockTimer* timer = expectTimer();
+  auto retry = request(3000 * kMs, 2); // a's request retried: RetryElsewhere leaves only the stalled A
+  ON_CALL(retry->context, shouldSelectAnotherHost(_))
+      .WillByDefault([this](const Upstream::Host& host) { return &host == hosts_[1].get(); });
+  EXPECT_EQ(lb_->chooseHost(&retry->context).host, nullptr);
+  auto f = request(5000 * kMs); // B paced (40 ms): waits, behind the retry in EDF order
+  EXPECT_EQ(lb_->chooseHost(&f->context).host, nullptr);
+  EXPECT_EQ(lb_->oracleQueueLength(), 2u);
+  advance(40);
+  EXPECT_CALL(retry->context, onAsyncHostSelection(_, _)).Times(0); // bypassed, still waiting
+  expectSent(*f, 1);                                                // not blocked by the retry
+  timer->invokeCallback();
+  EXPECT_EQ(lb_->oracleQueueLength(), 1u);
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#oraclefilter

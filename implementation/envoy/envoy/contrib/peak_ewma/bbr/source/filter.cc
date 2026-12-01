@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.34.0)
 #include "contrib/peak_ewma/bbr/source/filter.h"
 
 #include <chrono>
