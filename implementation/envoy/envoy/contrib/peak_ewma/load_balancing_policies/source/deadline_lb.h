@@ -53,6 +53,7 @@
 #include "envoy/upstream/load_balancer.h"
 #include "envoy/upstream/upstream.h"
 
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional.h"
 #include "contrib/envoy/extensions/load_balancing_policies/peak_ewma_deadline/v3alpha/peak_ewma_deadline.pb.h"
@@ -87,6 +88,43 @@ private:
   int64_t stamp_ns_ ABSL_GUARDED_BY(mu_){0};
 };
 
+// QueueRtpropFilter: a host's rounds (counted as in BBR's update_bw, on every answer) and the windowed max over
+// QUEUE_WINDOW_ROUNDS rounds of its QueueWaves max(0, n - k) / k; n is this Ingress's attempts in progress at the
+// host, counted here from the testbed_bbr upstream filter's hooks, k the WorkerCount of the answers.
+class QueueRound {
+public:
+  static constexpr uint64_t kWindowRounds = 10; // QUEUE_WINDOW_ROUNDS
+  // queue_on_send: the attempt now counts in n; returns its prior_delivered.
+  uint64_t onSend();
+  // queue_on_answer: the attempt left n; worker_count is the answer's WorkerCount, if any.
+  void onAnswer(uint64_t prior_delivered, absl::optional<uint32_t> worker_count);
+  // An attempt that ended without an answer: it leaves n, nothing else (only answers advance delivered).
+  void onEnd();
+  absl::optional<uint32_t> workerCount() const;
+  double qMax() const; // q_max.value()
+  uint64_t round() const;
+  uint64_t inflight() const;
+
+private:
+  void sampleLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  mutable absl::Mutex mu_;
+  uint64_t inflight_ ABSL_GUARDED_BY(mu_){0};
+  uint64_t delivered_ ABSL_GUARDED_BY(mu_){0};
+  uint64_t next_round_delivered_ ABSL_GUARDED_BY(mu_){0};
+  uint64_t round_ ABSL_GUARDED_BY(mu_){0};
+  BbrMinMax q_max_ ABSL_GUARDED_BY(mu_);
+  absl::optional<uint32_t> k_ ABSL_GUARDED_BY(mu_);
+};
+
+// queue_rtprop_keep: true if not (margin * (q_max + 1) * rtprop_ns > remaining_ns); a request without a deadline is
+// kept, a late one is not, and a host without an RTprop or a WorkerCount is kept (unmeasured).
+bool queueRtpropKeep(double margin, double q_max, absl::optional<int64_t> rtprop_ns,
+                     absl::optional<uint32_t> worker_count, absl::optional<int64_t> remaining_ns);
+
+// WorkerCount (abstraction/protocol/design.md#workercount): the x-worker-threads value, or none if it is not a
+// decimal integer in 1 ..= 2^32 - 1 without sign or leading zeros (never an error).
+absl::optional<uint32_t> parseWorkerCount(absl::string_view value);
+
 // Start times (monotonic ns) of the requests pending at one host, shared by all workers' balancers.
 struct PendingRequests : public Upstream::HostLbPolicyData {
   bool receivesOrcaLoadReport() const override { return false; }
@@ -106,6 +144,8 @@ struct PendingRequests : public Upstream::HostLbPolicyData {
   BbrState& bbr() { return bbr_; }
   // HopelessDrop: this host's HostRtprop (fed by the testbed_bbr upstream filter).
   HostRtprop& hostRtprop() { return host_rtprop_; }
+  // QueueRtpropFilter: this host's QueueRound (fed by the testbed_bbr upstream filter).
+  QueueRound& queueRound() { return queue_round_; }
 
 private:
   mutable absl::Mutex mu_;
@@ -115,6 +155,7 @@ private:
   TokenBucket token_bucket_;
   BbrState bbr_;
   HostRtprop host_rtprop_;
+  QueueRound queue_round_;
 };
 
 // A request's pending entries (one per host handed to it, retries included); removed from the hosts'
@@ -191,6 +232,8 @@ private:
   // HopelessDrop (hopeless_drop set): remaining_ns is below the RTprop of every healthy host (BBR's with bbr, else
   // the HostRtprop); false if any is unmeasured or the switch is off.
   bool hopeless(int64_t remaining_ns) const;
+  // FilterProbe's coin for a refused host (false when off or something is pending at it).
+  bool probeCoin(const Upstream::HostConstSharedPtr& host, int64_t now_mono, bool has_pending);
   Upstream::HostSelectionResponse enqueue(Upstream::LoadBalancerContext* context, int64_t deadline_unix_ns);
   Upstream::HostSelectionResponse waitAsRetry(Upstream::LoadBalancerContext* context, int64_t deadline_unix_ns);
 
@@ -203,6 +246,7 @@ private:
   // BbrFilter initial cwnd; set iff the config has bbr (lb_filter = bbr).
   const absl::optional<uint32_t> bbr_init_cwnd_;
   const bool hopeless_drop_; // HopelessDrop switch (lb_hopeless_drop)
+  const bool queue_rtprop_;  // QueueRtpropFilter (lb_filter = queue_rtprop)
   std::list<Entry> queue_;         // first attempts waiting (FilterWaitQueue, FIFO)
   std::list<Entry> retry_waiters_; // refused LB retries, re-checked every scan, never dropped
   Event::TimerPtr timer_; // created on the first enqueue, on this worker's dispatcher

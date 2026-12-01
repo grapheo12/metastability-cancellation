@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.29.0)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -399,6 +399,107 @@ TEST_F(PeakEwmaDeadlineTest, HopelessDropOffByDefault) {
   }
   auto r = request(399 * kMs);
   EXPECT_EQ(lb_->chooseHost(&r->context).host, hosts_[0]); // switch off: sent as before
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+TEST(QueueRtpropKeepTest, WorkedExample) {
+  constexpr int64_t kRtprop = 400'000'000;
+  constexpr int64_t kT = 4'000'000'000;
+  EXPECT_TRUE(queueRtpropKeep(1.0, 0.0, kRtprop, 40, kT));   // n = 40: 400 ms
+  EXPECT_TRUE(queueRtpropKeep(1.0, 2.0, kRtprop, 40, kT));   // n = 120: 1.2 s
+  EXPECT_TRUE(queueRtpropKeep(1.0, 9.0, kRtprop, 40, kT));   // n = 400: exactly fits
+  EXPECT_FALSE(queueRtpropKeep(1.0, 9.025, kRtprop, 40, kT)); // n = 401: 4.01 s
+  EXPECT_TRUE(queueRtpropKeep(1.0, 50.0, absl::nullopt, 40, kT)); // RTprop unmeasured
+  EXPECT_TRUE(queueRtpropKeep(1.0, 50.0, kRtprop, absl::nullopt, kT)); // WorkerCount unknown
+  EXPECT_FALSE(queueRtpropKeep(2.0, 0.0, kRtprop, 40, 700'000'000)); // gamma 2: 800 ms > 700 ms
+  EXPECT_TRUE(queueRtpropKeep(1.0, 50.0, kRtprop, 40, absl::nullopt)); // no deadline: never filtered
+  EXPECT_FALSE(queueRtpropKeep(1.0, 0.0, absl::nullopt, absl::nullopt, 0)); // already late
+}
+
+// Design: abstraction/protocol/design.md#workercount
+TEST(QueueRtpropKeepTest, ParseWorkerCount) {
+  EXPECT_EQ(parseWorkerCount("40"), 40u);
+  EXPECT_EQ(parseWorkerCount("4294967295"), 4294967295u);
+  EXPECT_FALSE(parseWorkerCount("4294967296").has_value());
+  EXPECT_FALSE(parseWorkerCount("0").has_value());
+  EXPECT_FALSE(parseWorkerCount("040").has_value());
+  EXPECT_FALSE(parseWorkerCount("+4").has_value());
+  EXPECT_FALSE(parseWorkerCount("").has_value());
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+TEST(QueueRoundTest, PeakHeldForTheWindowAndFrozenWithoutRounds) {
+  QueueRound q;
+  q.onAnswer(q.onSend(), absl::nullopt); // no WorkerCount yet: no sample
+  EXPECT_EQ(q.qMax(), 0.0);
+  EXPECT_FALSE(q.workerCount().has_value());
+  q.onAnswer(q.onSend(), 40u);
+  EXPECT_EQ(q.round(), 2u);
+  std::vector<uint64_t> tags;
+  for (int i = 0; i < 401; ++i) {
+    tags.push_back(q.onSend());
+  }
+  EXPECT_EQ(q.inflight(), 401u);
+  EXPECT_DOUBLE_EQ(q.qMax(), 9.025); // (401 - 40) / 40
+  for (const uint64_t tag : tags) {
+    q.onAnswer(tag, 40u); // the first ends round 3, the rest are in it
+  }
+  EXPECT_EQ(q.round(), 3u);
+  EXPECT_EQ(q.inflight(), 0u);
+  EXPECT_DOUBLE_EQ(q.qMax(), 9.025); // no new round without new sends: held (lockout)
+  for (int j = 1; j <= 9; ++j) {
+    q.onAnswer(q.onSend(), 40u); // one round per send and answer
+  }
+  EXPECT_EQ(q.round(), 12u);
+  EXPECT_DOUBLE_EQ(q.qMax(), 9.025); // peak at round 2: 12 - 2 = 10, not > 10
+  q.onAnswer(q.onSend(), 40u);
+  EXPECT_EQ(q.qMax(), 0.0); // round 13: expired
+  q.onSend();
+  q.onEnd(); // ended without an answer: leaves n, no round
+  EXPECT_EQ(q.round(), 13u);
+  EXPECT_EQ(q.inflight(), 0u);
+}
+
+// QueueRtpropFilter on the PeakEwmaDeadline.
+class PeakEwmaDeadlineQueueRtpropTest : public PeakEwmaDeadlineTest {
+protected:
+  void SetUp() override {
+    config_.set_queue_rtprop(true);
+    PeakEwmaDeadlineTest::SetUp();
+  }
+  // Host i: RTprop rtt_ms, WorkerCount 40, and n attempts in progress (sent, not answered).
+  void load(size_t i, int64_t rtt_ms, int n) {
+    auto pending = hosts_[i]->typedLbPolicyData<PendingRequests>();
+    pending->hostRtprop().sample(rtt_ms * kMs, mono_ns_);
+    pending->queueRound().onAnswer(pending->queueRound().onSend(), 40u);
+    for (int j = 0; j < n; ++j) {
+      pending->queueRound().onSend();
+    }
+  }
+};
+
+// Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+TEST_F(PeakEwmaDeadlineQueueRtpropTest, KeepsWhereQueueTimesRtpropFits) {
+  setHost(0, 100, 0); // lower cost
+  setHost(1, 300, 0);
+  load(0, 400, 401); // (9.025 + 1) x 400 ms = 4.01 s
+  load(1, 400, 400); // (9 + 1) x 400 ms = 4 s
+  auto r = request(4000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&r->context).host, hosts_[1]); // host 0 refused despite its lower cost
+  auto none = request(3999 * kMs);
+  expectTimer();
+  EXPECT_EQ(lb_->chooseHost(&none->context).host, nullptr); // both refused: waits
+  EXPECT_EQ(lb_->queueLength(), 1u);
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+TEST_F(PeakEwmaDeadlineQueueRtpropTest, ProvisionalRttIsNotApplied) {
+  setHost(0, 100000, 0); // a 100 s RTT average would refuse host 0 under deadline_provisional_rtt
+  setHost(1, 300000, 0);
+  load(0, 400, 0);
+  load(1, 400, 0);
+  auto r = request(4000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&r->context).host, hosts_[0]);
 }
 
 // TokenBucketFilter: slo 4 s, the other parameters at their defaults (init_r 50/s, max_tokens 10).

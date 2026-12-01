@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.29.0)
 #include "contrib/peak_ewma/bbr/source/filter.h"
 
 #include <chrono>
@@ -35,6 +35,8 @@ Http::FilterHeadersStatus BbrAttemptFilter::decodeHeaders(Http::RequestHeaderMap
   host_ = upstream->upstreamHost(); // this attempt's host
   sent_mono_ns_ = monoNowNs();
   sent_ = true;
+  // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+  queue_prior_delivered_ = pending->queueRound().onSend(); // queue_on_send
   bbr_ = pending->bbr().initialized();
   if (bbr_) {
     tag_ = pending->bbr().onSend(sent_mono_ns_, [this]() { return random_.random(); });
@@ -44,7 +46,7 @@ Http::FilterHeadersStatus BbrAttemptFilter::decodeHeaders(Http::RequestHeaderMap
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#deliveryratesample
-Http::FilterHeadersStatus BbrAttemptFilter::encodeHeaders(Http::ResponseHeaderMap&, bool) {
+Http::FilterHeadersStatus BbrAttemptFilter::encodeHeaders(Http::ResponseHeaderMap& headers, bool) {
   if (!sent_ || resolved_) {
     return Http::FilterHeadersStatus::Continue;
   }
@@ -60,6 +62,13 @@ Http::FilterHeadersStatus BbrAttemptFilter::encodeHeaders(Http::ResponseHeaderMa
   const int64_t now = monoNowNs();
   // Design: abstraction/ingress/load_balancer/design.md#hostrtprop
   pending->hostRtprop().sample(now - sent_mono_ns_, now); // attempt_answered
+  // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+  const auto worker_threads = headers.get(Http::LowerCaseString("x-worker-threads"));
+  pending->queueRound().onAnswer( // queue_on_answer, with the answer's WorkerCount
+      queue_prior_delivered_,
+      worker_threads.empty() ? absl::nullopt
+                             : LoadBalancingPolicies::PeakEwma::parseWorkerCount(
+                                   worker_threads[0]->value().getStringView()));
   if (bbr_) {
     pending->bbr().onAnswer(tag_, now, [this]() { return random_.random(); });
     bbrTrace(unixNowNs(), "answer", host_->address()->asString(), pending->bbr().snapshot(),
@@ -70,12 +79,17 @@ Http::FilterHeadersStatus BbrAttemptFilter::encodeHeaders(Http::ResponseHeaderMa
 
 // Design: abstraction/ingress/load_balancer/design.md#attemptloss
 void BbrAttemptFilter::onDestroy() {
-  if (!sent_ || resolved_ || !bbr_) {
+  if (!sent_ || resolved_) {
     return;
   }
   resolved_ = true; // ended without response headers
   auto pending = host_->typedLbPolicyData<PendingRequests>();
   if (!pending.has_value()) {
+    return;
+  }
+  // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+  pending->queueRound().onEnd(); // leaves the attempts in progress; no answer, so no round
+  if (!bbr_) {
     return;
   }
   const int64_t now = monoNowNs();

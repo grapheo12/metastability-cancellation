@@ -67,6 +67,13 @@ message PeakEwmaDeadline {
   // below the RTprop of every healthy host (the bbr RTprop with bbr set, else the host's minimum answered-attempt
   // latency over 10 s, reported by the testbed_bbr upstream filter) is dropped at once instead of at its deadline.
   bool hopeless_drop = 8;
+
+  // QueueRtpropFilter (abstraction/ingress/load_balancer/design.md#queuertpropfilter). When set, the deadline test
+  // above is replaced: a host is kept for a request with a deadline only if filter_margin x (q_max + 1) x its
+  // minimum answered-attempt latency over 10 s fits in the time left, q_max being the largest of its attempts in
+  // progress beyond its worker count, per worker, over the last 10 rounds (the testbed_bbr upstream filter reports
+  // the sends and answers). probe_tau, waiting and hopeless_drop are as above.
+  bool queue_rtprop = 9;
 }
 
 // The BbrFilter's parameter (the Ingress's lb_bbr_init_cwnd). Every other value is a Linux constant.

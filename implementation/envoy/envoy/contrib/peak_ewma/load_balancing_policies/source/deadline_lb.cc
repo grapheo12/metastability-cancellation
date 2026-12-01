@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.29.0)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -56,6 +56,96 @@ void HostRtprop::sample(int64_t latency_ns, int64_t now_ns) {
 absl::optional<int64_t> HostRtprop::value() const {
   absl::MutexLock lock(&mu_);
   return min_rtt_ns_;
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+uint64_t QueueRound::onSend() {
+  absl::MutexLock lock(&mu_);
+  ++inflight_;
+  sampleLocked();
+  return delivered_; // prior_delivered
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+void QueueRound::onAnswer(uint64_t prior_delivered, absl::optional<uint32_t> worker_count) {
+  absl::MutexLock lock(&mu_);
+  inflight_ = inflight_ > 0 ? inflight_ - 1 : 0;
+  if (worker_count.has_value()) {
+    k_ = worker_count;
+  }
+  ++delivered_;
+  if (prior_delivered >= next_round_delivered_) { // a round has passed
+    next_round_delivered_ = delivered_;
+    ++round_;
+  }
+  sampleLocked();
+}
+
+void QueueRound::onEnd() {
+  absl::MutexLock lock(&mu_);
+  inflight_ = inflight_ > 0 ? inflight_ - 1 : 0;
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+void QueueRound::sampleLocked() {
+  if (!k_.has_value()) {
+    return; // no WorkerCount yet: no QueueWaves
+  }
+  const uint64_t k = *k_;
+  const double waves = static_cast<double>(inflight_ > k ? inflight_ - k : 0) / static_cast<double>(k);
+  q_max_.runningMax(kWindowRounds, round_, waves);
+}
+
+absl::optional<uint32_t> QueueRound::workerCount() const {
+  absl::MutexLock lock(&mu_);
+  return k_;
+}
+
+double QueueRound::qMax() const {
+  absl::MutexLock lock(&mu_);
+  return q_max_.value();
+}
+
+uint64_t QueueRound::round() const {
+  absl::MutexLock lock(&mu_);
+  return round_;
+}
+
+uint64_t QueueRound::inflight() const {
+  absl::MutexLock lock(&mu_);
+  return inflight_;
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+bool queueRtpropKeep(double margin, double q_max, absl::optional<int64_t> rtprop_ns,
+                     absl::optional<uint32_t> worker_count, absl::optional<int64_t> remaining_ns) {
+  if (!remaining_ns.has_value()) {
+    return true; // no RequestDeadline: never filtered
+  }
+  if (*remaining_ns <= 0) {
+    return false; // already late
+  }
+  if (!rtprop_ns.has_value() || !worker_count.has_value()) {
+    return true; // unmeasured: eligible
+  }
+  return !(margin * (q_max + 1.0) * static_cast<double>(*rtprop_ns) > static_cast<double>(*remaining_ns));
+}
+
+absl::optional<uint32_t> parseWorkerCount(absl::string_view value) {
+  if (value.empty() || value.size() > 10 || value[0] == '0') {
+    return absl::nullopt;
+  }
+  uint64_t n = 0;
+  for (const char c : value) {
+    if (c < '0' || c > '9') {
+      return absl::nullopt;
+    }
+    n = n * 10 + static_cast<uint64_t>(c - '0');
+  }
+  if (n < 1 || n > 4294967295ULL) {
+    return absl::nullopt;
+  }
+  return static_cast<uint32_t>(n);
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#filterprobe
@@ -146,7 +236,7 @@ PeakEwmaDeadlineLoadBalancer::PeakEwmaDeadlineLoadBalancer(
                         ? static_cast<double>(DurationUtil::durationToMilliseconds(config.probe_tau()))
                         : 0.0),
       token_params_(tokenParamsOf(config)), bbr_init_cwnd_(bbrInitCwndOf(config)),
-      hopeless_drop_(config.hopeless_drop()) {
+      hopeless_drop_(config.hopeless_drop()), queue_rtprop_(config.queue_rtprop()) {
   for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
     addPendingDataToHosts(host_set->hosts(), token_params_, bbr_init_cwnd_, monoNowNs());
   }
@@ -302,6 +392,20 @@ PeakEwmaDeadlineLoadBalancer::decide(absl::optional<int64_t> remaining_ns, const
       keep[i] = true; // no deadline: not filtered
     } else if (late) {
       keep[i] = false;
+    } else if (queue_rtprop_) {
+      // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+      auto pending = hosts[i]->typedLbPolicyData<PendingRequests>(); // (q_max + 1) x HostRtprop fits in the time left
+      if (pending.has_value()) {
+        const double q_max = pending->queueRound().qMax();
+        const absl::optional<int64_t> rtprop = pending->hostRtprop().value();
+        keep[i] = queueRtpropKeep(filter_margin_, q_max, rtprop, pending->queueRound().workerCount(), remaining_ns);
+        provisional[i] = rtprop.has_value() ? (q_max + 1.0) * static_cast<double>(*rtprop) / 1e6 : 0.0; // traced
+      } else {
+        keep[i] = true;
+      }
+      if (!keep[i]) {
+        probe[i] = probeCoin(hosts[i], now_mono, has_pending);
+      }
     } else if (token_params_.has_value()) {
       // Design: abstraction/ingress/load_balancer/design.md#tokenbucketfilter
       auto pending = hosts[i]->typedLbPolicyData<PendingRequests>(); // TokenBucketFilter: a whole token, no RTT test
@@ -316,13 +420,8 @@ PeakEwmaDeadlineLoadBalancer::decide(absl::optional<int64_t> remaining_ns, const
       // The filter: reject the host if its ProvisionalCurrentRTT exceeds the request's time left.
       keep[i] = !(filter_margin_ * provisional[i] * 1e6 > static_cast<double>(*remaining_ns)); // FilterMargin
       // Design: abstraction/ingress/load_balancer/design.md#filterprobe
-      if (!keep[i] && probe_tau_ms_ > 0.0 && !has_pending) { // refused, nothing pending: P(heads) = 1 - e^(-dt/tau)
-        auto pending = hosts[i]->typedLbPolicyData<PendingRequests>();
-        const int64_t last = pending.has_value() ? pending->lastSent() : 0;
-        const double dt_ms = static_cast<double>(static_cast<uint64_t>(now_mono - last)) / 1e6;
-        const double p = 1.0 - std::exp(-dt_ms / probe_tau_ms_);
-        const double u = static_cast<double>(random_.random() >> 11) * (1.0 / 9007199254740992.0); // [0, 1)
-        probe[i] = u < p;
+      if (!keep[i]) {
+        probe[i] = probeCoin(hosts[i], now_mono, has_pending);
       }
     }
     if (keep[i] && costs[i] < best) {
@@ -403,6 +502,20 @@ PeakEwmaDeadlineLoadBalancer::decide(absl::optional<int64_t> remaining_ns, const
     }
   }
   return chosen < hosts.size() ? hosts[chosen] : nullptr;
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#filterprobe
+bool PeakEwmaDeadlineLoadBalancer::probeCoin(const Upstream::HostConstSharedPtr& host, int64_t now_mono,
+                                             bool has_pending) {
+  if (probe_tau_ms_ <= 0.0 || has_pending) {
+    return false; // off, or something pending: no flip
+  }
+  auto pending = host->typedLbPolicyData<PendingRequests>(); // refused, nothing pending: P(heads) = 1 - e^(-dt/tau)
+  const int64_t last = pending.has_value() ? pending->lastSent() : 0;
+  const double dt_ms = static_cast<double>(static_cast<uint64_t>(now_mono - last)) / 1e6;
+  const double p = 1.0 - std::exp(-dt_ms / probe_tau_ms_);
+  const double u = static_cast<double>(random_.random() >> 11) * (1.0 / 9007199254740992.0); // [0, 1)
+  return u < p;
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#filterprobe

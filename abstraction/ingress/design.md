@@ -199,11 +199,11 @@ Regenerate from the repository root with `python3 implementation/spec_tools/trac
 <!-- trace:begin -->
 | Design subsection | Implementation (file:line) |
 |---|---|
-| [Structure](#structure) | [ingress.py:245](../../implementation/envoy/bin/ingress.py#L245) |
+| [Structure](#structure) | [ingress.py:254](../../implementation/envoy/bin/ingress.py#L254) |
 | [Shared state](#shared-state) | not traced |
-| [Configuration validation](#configuration-validation) | [ingress.py:67](../../implementation/envoy/bin/ingress.py#L67), [test_ingress.py:31](../../implementation/envoy/wrappers/test_ingress.py#L31), [test_ingress.py:70](../../implementation/envoy/wrappers/test_ingress.py#L70), [test_ingress.py:97](../../implementation/envoy/wrappers/test_ingress.py#L97) |
-| [Concurrency model](#concurrency-model) | [ingress.py:364](../../implementation/envoy/bin/ingress.py#L364) |
+| [Configuration validation](#configuration-validation) | [ingress.py:70](../../implementation/envoy/bin/ingress.py#L70), [test_ingress.py:31](../../implementation/envoy/wrappers/test_ingress.py#L31), [test_ingress.py:70](../../implementation/envoy/wrappers/test_ingress.py#L70), [test_ingress.py:97](../../implementation/envoy/wrappers/test_ingress.py#L97), [test_ingress.py:125](../../implementation/envoy/wrappers/test_ingress.py#L125) |
+| [Concurrency model](#concurrency-model) | [ingress.py:373](../../implementation/envoy/bin/ingress.py#L373) |
 | [Time base](#time-base) | [convert.py:136](../../implementation/envoy/wrappers/convert.py#L136) |
-| [Shutdown](#shutdown) | [ingress.py:373](../../implementation/envoy/bin/ingress.py#L373), [convert.py:174](../../implementation/envoy/wrappers/convert.py#L174) |
-| [Why one upstream connection per client and backend](#why-one-upstream-connection-per-client-and-backend) | [ingress.py:256](../../implementation/envoy/bin/ingress.py#L256) |
+| [Shutdown](#shutdown) | [ingress.py:382](../../implementation/envoy/bin/ingress.py#L382), [convert.py:174](../../implementation/envoy/wrappers/convert.py#L174) |
+| [Why one upstream connection per client and backend](#why-one-upstream-connection-per-client-and-backend) | [ingress.py:265](../../implementation/envoy/bin/ingress.py#L265) |
 <!-- trace:end -->

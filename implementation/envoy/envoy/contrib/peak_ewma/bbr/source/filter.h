@@ -1,6 +1,6 @@
 #pragma once
 
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.29.0)
 // impl/envoy (cancellation testbed): the testbed_bbr upstream filter. One instance per upstream attempt: decodeHeaders
 // (the attempt's request is sent) calls the host's BbrState onSend, encodeHeaders (response headers, whatever the
 // status) onAnswer, and onDestroy without response headers onCancel if another attempt of the request already
@@ -49,6 +49,7 @@ private:
   Upstream::HostDescriptionConstSharedPtr host_;
   LoadBalancingPolicies::PeakEwma::BbrSendTag tag_;
   int64_t sent_mono_ns_{0}; // when the attempt's request was sent
+  uint64_t queue_prior_delivered_{0}; // QueueRtpropFilter tag (queue_on_send)
   bool bbr_{false};         // the host's BbrState is initialized (lb_filter = bbr)
   bool sent_{false};        // the attempt was sent to a host balanced by peak_ewma_deadline
   bool resolved_{false}; // onAnswer or onLoss was called

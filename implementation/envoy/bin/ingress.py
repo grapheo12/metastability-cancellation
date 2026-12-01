@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Source: abstraction/ingress/design.md (ingress v0.21.0)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.28.0)
+# Source: abstraction/ingress/design.md (ingress v0.22.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.29.0)
 # Source: abstraction/ingress/frontend/design.md (frontend v0.11.0)
 # Source: abstraction/ingress/retry_policy/design.md (retry_policy v0.8.0)
 # Source: abstraction/ingress/upstream_pool/design.md (upstream_pool v0.1.2)
@@ -15,7 +15,9 @@ deadline_provisional_rtt (the testbed's peak_ewma_deadline policy: ProvisionalCu
 backend, lowest PeakEwmaCost, per-worker wait queue; RequestDeadline from the x-request-deadline header), or with
 token_bucket (the same policy with its TokenBucketFilter: a per-backend token bucket, the testbed_token_bucket
 upstream filter reporting each attempt's latency for the TokenRate AIMD), or with bbr (the same policy with its
-BbrFilter: Linux BBR v1 per backend, the testbed_bbr upstream filter reporting each attempt's send, answer or loss);
+BbrFilter: Linux BBR v1 per backend, the testbed_bbr upstream filter reporting each attempt's send, answer or loss),
+or with queue_rtprop (the same policy with the QueueRtpropFilter: (q_max + 1) x HostRtprop <= time left, from the
+testbed_bbr filter's sends and answers);
 forward_mode hedge only (HedgedForwarding: the first answer of any attempt wins, the others are reset);
 lb_retry_policy none, timeout (TimeoutHedge: Envoy hedging on per_try_timeout) or anxious (the testbed_anxious
 upstream filter and the router's 10 ms retry hook, RetryElsewhere through previous_hosts).
@@ -41,7 +43,8 @@ import convert  # noqa: E402
 ENVOY = os.path.join(HERE, "..", "build", "envoy-static")
 LB_POLICIES = ("round_robin", "least_outstanding", "power_of_two", "ewma", "peak_ewma")
 LB_FILTERS = ("none", "deadline_mean", "deadline_mean_per_worker", "deadline_mean_queue_plus_share", "deadline_mmk",
-              "deadline_provisional_rtt", "token_bucket", "bbr")
+              "deadline_provisional_rtt", "queue_rtprop", "token_bucket", "bbr")
+PEAK_FILTERS = ("deadline_provisional_rtt", "queue_rtprop", "token_bucket", "bbr")  # need lb_policy peak_ewma
 RETRY_POLICIES = ("none", "timeout", "anxious")
 # (flag, valid, error) of the TokenBucketFilter parameters, in the spec's validation order
 # (abstraction/ingress/design.md#configuration-validation).
@@ -71,11 +74,10 @@ def validate(args):
         fail("lb_policy must be " + ", ".join(LB_POLICIES[:-1]) + " or " + LB_POLICIES[-1])
     if args.lb_filter not in LB_FILTERS:
         fail("lb_filter must be " + ", ".join(LB_FILTERS[:-1]) + " or " + LB_FILTERS[-1])
-    if args.lb_filter in ("deadline_provisional_rtt", "token_bucket", "bbr") and args.lb_policy != "peak_ewma":
+    if args.lb_filter in PEAK_FILTERS and args.lb_policy != "peak_ewma":
         fail(f"lb_filter {args.lb_filter} needs lb_policy peak_ewma")
-    if args.lb_policy == "peak_ewma" and args.lb_filter not in ("none", "deadline_provisional_rtt", "token_bucket",
-                                                                 "bbr"):
-        fail("lb_policy peak_ewma needs lb_filter none, deadline_provisional_rtt, token_bucket or bbr")
+    if args.lb_policy == "peak_ewma" and args.lb_filter not in ("none",) + PEAK_FILTERS:
+        fail("lb_policy peak_ewma needs lb_filter none, deadline_provisional_rtt, queue_rtprop, token_bucket or bbr")
     if args.lb_policy != "peak_ewma":
         fail(f"lb_policy {args.lb_policy} is not supported by this implementation")
     try:
@@ -115,8 +117,8 @@ def validate(args):
     if args.lb_hopeless_drop not in ("true", "false"):
         fail("lb_hopeless_drop must be true or false")
     args.lb_hopeless_drop = args.lb_hopeless_drop == "true"
-    if args.lb_hopeless_drop and args.lb_filter not in ("deadline_provisional_rtt", "bbr"):
-        fail("lb_hopeless_drop true needs lb_filter deadline_provisional_rtt or bbr")
+    if args.lb_hopeless_drop and args.lb_filter not in ("deadline_provisional_rtt", "queue_rtprop", "bbr"):
+        fail("lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop or bbr")
     if args.lb_retry_policy not in RETRY_POLICIES:
         fail("lb_retry_policy must be one of none, timeout, anxious")
     if args.forward_mode not in ("relay", "hedge"):
@@ -179,7 +181,7 @@ def anxious(args):
 # Design: abstraction/ingress/load_balancer/design.md#lbpolicy
 def cluster_policy(args):
     """The Envoy load-balancing policy for the validated flags (lb_policy is peak_ewma)."""
-    if args.lb_filter in ("deadline_provisional_rtt", "token_bucket", "bbr"):
+    if args.lb_filter in PEAK_FILTERS:
         return "PEAK_EWMA_DEADLINE"
     return "PEAK_EWMA"
 
@@ -194,9 +196,10 @@ def upstream_filters(args, backends):
         filters.append({"name": "envoy.filters.http.testbed_token_bucket", "typed_config": {
             "@type": "type.googleapis.com/envoy.extensions.filters.http.testbed_token_bucket.v3alpha."
                      "TestbedTokenBucket"}})
-    if args.lb_filter == "bbr" or args.lb_hopeless_drop:
+    if args.lb_filter in ("bbr", "queue_rtprop") or args.lb_hopeless_drop:
         # Design: abstraction/ingress/load_balancer/design.md#deliveryratesample
         # Design: abstraction/ingress/load_balancer/design.md#hostrtprop
+        # Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
         filters.append({"name": "envoy.filters.http.testbed_bbr", "typed_config": {
             "@type": "type.googleapis.com/envoy.extensions.filters.http.testbed_bbr.v3alpha.TestbedBbr"}})
     if anxious(args):
@@ -227,6 +230,12 @@ def bbr_config(args):
         return {}
     # Design: abstraction/ingress/load_balancer/design.md#bbrfilter
     return {"bbr": {"init_cwnd": args.lb_bbr_init_cwnd}}
+
+
+def queue_rtprop_config(args):
+    """The peak_ewma_deadline queue_rtprop field (QueueRtpropFilter), or {} without lb_filter queue_rtprop."""
+    # Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+    return {"queue_rtprop": True} if args.lb_filter == "queue_rtprop" else {}
 
 
 def hopeless_drop_config(args):
@@ -278,7 +287,7 @@ def envoy_config(args, backends, admin_port, access_log, upstream_log=None):
                              # Design: abstraction/ingress/load_balancer/design.md#filterprobe
                              **({"probe_tau": f"{args.lb_probe_tau_ms / 1000:.6f}s"} if args.lb_probe_tau_ms > 0 else {}),
                              **token_bucket_config(args), **bbr_config(args),
-                             **hopeless_drop_config(args)}}}]}
+                             **queue_rtprop_config(args), **hopeless_drop_config(args)}}}]}
     router = {"name": "envoy.filters.http.router", "typed_config": {
         "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"}}
     if upstream_log is not None:  # one line per upstream attempt (forwards.csv)
