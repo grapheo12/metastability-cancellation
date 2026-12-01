@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -14,6 +14,7 @@
 
 #include "source/common/protobuf/utility.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/numbers.h"
 
 namespace Envoy {
@@ -212,10 +213,47 @@ void PendingRegistration::add(Upstream::HostConstSharedPtr host, int64_t start_n
   entries_.emplace_back(std::move(host), start_ns);
 }
 
+namespace {
+// The ServiceScenario of one OracleServer as the server builds it: states by index, the schedule in ns, and Markov
+// rows with their targets in bytewise name order (abstraction/server/service_scenario/design.md#servicescenario).
+ScenarioSpec scenarioSpecOf(
+    const envoy::extensions::load_balancing_policies::peak_ewma_deadline::v3alpha::OracleServer& server) {
+  ScenarioSpec spec;
+  absl::flat_hash_map<std::string, size_t> index;
+  for (const auto& st : server.states()) {
+    index[st.name()] = spec.states.size();
+    spec.states.push_back(ScenarioStateSpec{st.name(), st.service_us(), st.stall()});
+  }
+  spec.stream = server.stream();
+  if (server.has_markov()) {
+    spec.markov = true;
+    spec.initial = index.at(server.markov().initial());
+    spec.step_ns = server.markov().step_ms() * 1000000;
+    spec.rows.resize(spec.states.size());
+    for (const auto& row : server.markov().rows()) {
+      std::vector<std::pair<std::string, double>> targets;
+      for (const auto& t : row.targets()) {
+        targets.emplace_back(t.to(), t.p());
+      }
+      std::sort(targets.begin(), targets.end()); // bytewise name order
+      for (const auto& [to, p] : targets) {
+        spec.rows[index.at(row.from())].emplace_back(index.at(to), p);
+      }
+    }
+  } else {
+    for (const auto& e : server.schedule()) {
+      spec.schedule.emplace_back(e.at_ms() * 1000000, index.at(e.state()));
+    }
+  }
+  return spec;
+}
+} // namespace
+
 void PeakEwmaDeadlineLoadBalancer::addPendingDataToHosts(const Upstream::HostVector& hosts,
                                                          const absl::optional<TokenParams>& token_params,
                                                          absl::optional<uint32_t> bbr_init_cwnd,
-                                                         int64_t now_mono_ns) {
+                                                         int64_t now_mono_ns,
+                                                         const absl::optional<OracleConfig>& oracle) {
   static absl::Mutex attach_mu; // worker balancers are created concurrently; attach once per host
   absl::MutexLock lock(&attach_mu);
   for (const auto& host : hosts) {
@@ -229,6 +267,16 @@ void PeakEwmaDeadlineLoadBalancer::addPendingDataToHosts(const Upstream::HostVec
     // Design: abstraction/ingress/load_balancer/design.md#bbrfilter
     if (bbr_init_cwnd.has_value()) { // BbrState: STARTUP, cwnd init_cwnd, from the first balancer's start
       host->typedLbPolicyData<PendingRequests>()->bbr().init(*bbr_init_cwnd, now_mono_ns);
+    }
+    // Design: abstraction/ingress/load_balancer/design.md#scenariomirror
+    if (oracle.has_value()) { // the server at this address: its ScenarioMirror, worker count and backend index
+      for (int i = 0; i < oracle->servers_size(); ++i) {
+        const auto& server = oracle->servers(i);
+        if (server.address() == host->address()->asString()) {
+          host->typedLbPolicyData<PendingRequests>()->oracle().init(static_cast<size_t>(i), server.worker_count(),
+                                                                    scenarioSpecOf(server), oracle->seed());
+        }
+      }
     }
   }
 }
@@ -278,13 +326,14 @@ PeakEwmaDeadlineLoadBalancer::PeakEwmaDeadlineLoadBalancer(
                         : 0.0),
       token_params_(tokenParamsOf(config)), bbr_init_cwnd_(bbrInitCwndOf(config)),
       hopeless_drop_(config.hopeless_drop()), queue_rtprop_(config.queue_rtprop()),
-      queue_probe_(config.queue_rtprop() && config.queue_probe()) {
+      queue_probe_(config.queue_rtprop() && config.queue_probe()),
+      oracle_(config.has_oracle() ? absl::make_optional(config.oracle()) : absl::nullopt) {
   for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
-    addPendingDataToHosts(host_set->hosts(), token_params_, bbr_init_cwnd_, monoNowNs());
+    addPendingDataToHosts(host_set->hosts(), token_params_, bbr_init_cwnd_, monoNowNs(), oracle_);
   }
   pending_update_cb_ = priority_set_.addPriorityUpdateCb(
       [this](uint32_t, const Upstream::HostVector& hosts_added, const Upstream::HostVector&) -> absl::Status {
-        addPendingDataToHosts(hosts_added, token_params_, bbr_init_cwnd_, monoNowNs());
+        addPendingDataToHosts(hosts_added, token_params_, bbr_init_cwnd_, monoNowNs(), oracle_);
         return absl::OkStatus();
       });
 }
@@ -579,6 +628,9 @@ Upstream::HostSelectionResponse
 // Design: abstraction/ingress/load_balancer/design.md#peakewmadeadline
 PeakEwmaDeadlineLoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
   maybeAggregate();
+  if (oracle_.has_value()) {
+    return oracleChoose(context); // OracleFilter: every request through the OracleQueue
+  }
   const absl::optional<int64_t> deadline = deadlineOf(context);
   if (!deadline.has_value()) {
     // No RequestDeadline: never filtered, never waits.
@@ -693,6 +745,13 @@ PeakEwmaDeadlineLoadBalancer::waitAsRetry(Upstream::LoadBalancerContext* context
 // Design: abstraction/ingress/load_balancer/design.md#peakewmadeadline
 void PeakEwmaDeadlineLoadBalancer::scan() {
   maybeAggregate();
+  if (oracle_.has_value()) {
+    oracleTry();
+    if (!oracle_queue_.empty() && timer_ != nullptr) {
+      timer_->enableTimer(queue_tick_);
+    }
+    return;
+  }
   for (auto it = queue_.begin(); it != queue_.end();) {
     const int64_t now = nowUnixNs();
     const int64_t remaining = it->deadline_unix_ns - now;
@@ -746,6 +805,154 @@ void PeakEwmaDeadlineLoadBalancer::scan() {
   if ((!queue_.empty() || !retry_waiters_.empty()) && timer_ != nullptr) {
     timer_->enableTimer(queue_tick_);
   }
+}
+
+// True if some waiting entry can be the OracleQueue's head: not gone, and not an LbRetry past its deadline.
+bool PeakEwmaDeadlineLoadBalancer::oracleHasHead(int64_t now_unix_ns) const {
+  for (const auto& e : oracle_queue_) {
+    if (!*e.gone && !(e.retry && e.deadline_unix_ns - now_unix_ns <= 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// OracleFilter admission: sent at once if the OracleQueue has no head and a server is eligible, else it joins the
+// queue (older entries are sent by the scan, never from another request's chooseHost). A first attempt already past
+// its deadline is answered 503.
+Upstream::HostSelectionResponse
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+PeakEwmaDeadlineLoadBalancer::oracleChoose(Upstream::LoadBalancerContext* context) {
+  const absl::optional<int64_t> deadline = deadlineOf(context);
+  const bool retry = isRetry(context);
+  const int64_t now = nowUnixNs();
+  const int64_t deadline_ns = deadline.value_or(std::numeric_limits<int64_t>::max()); // none: never late
+  if (!retry && deadline_ns - now <= 0) {
+    trace_.queueEvent("dropped", 0, deadline_ns - now, "");
+    return {nullptr, std::string(kDroppedDetails)};
+  }
+  if (!oracleHasHead(now)) {
+    Upstream::HostConstSharedPtr host = oraclePick(context, deadline_ns - now);
+    if (host != nullptr) {
+      registerPending(context, host);
+      return {host};
+    }
+  }
+  if (!ensureTimer(context)) {
+    if (retry) { // never fail a retry: wait on a handle the router cancels when the request ends
+      return {nullptr, std::make_unique<Handle>(std::make_shared<bool>(false))};
+    }
+    return {nullptr, std::string(kDroppedDetails)};
+  }
+  auto gone = std::make_shared<bool>(false);
+  oracle_queue_.push_back(Entry{context, deadline_ns, now, gone, 0, retry});
+  trace_.queueEvent(retry ? "retry_waiting" : "queued", 0, deadline_ns - now, "");
+  return {nullptr, std::make_unique<Handle>(std::move(gone))};
+}
+
+// oracle_try: drop gone entries and first attempts past their deadline, then send the head (the oldest entry that is
+// not an LbRetry past its deadline) while a server is eligible. Each entry leaves the queue before its router is
+// called back, and the loop restarts from the front, so a callback cannot invalidate it.
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+void PeakEwmaDeadlineLoadBalancer::oracleTry() {
+  while (true) {
+    const int64_t now = nowUnixNs();
+    for (auto it = oracle_queue_.begin(); it != oracle_queue_.end();) {
+      const int64_t remaining = it->deadline_unix_ns - now;
+      const int64_t waited = now - it->queued_unix_ns;
+      if (*it->gone) {
+        trace_.queueEvent(it->retry ? "retry_gone" : "gone", waited, remaining, "");
+        it = oracle_queue_.erase(it);
+        continue;
+      }
+      if (!it->retry && remaining <= 0) { // a first attempt past its RequestDeadline: 503
+        Upstream::LoadBalancerContext* context = it->context;
+        oracle_queue_.erase(it);
+        trace_.queueEvent("dropped", waited, remaining, "");
+        context->onAsyncHostSelection(nullptr, std::string(kDroppedDetails));
+        it = oracle_queue_.begin(); // the callback may have changed the queue
+        continue;
+      }
+      ++it;
+    }
+    auto head = std::find_if(oracle_queue_.begin(), oracle_queue_.end(), [now](const Entry& e) {
+      return !(e.retry && e.deadline_unix_ns - now <= 0); // a late LbRetry is skipped, never failed
+    });
+    if (head == oracle_queue_.end()) {
+      return;
+    }
+    Upstream::HostConstSharedPtr host = oraclePick(head->context, head->deadline_unix_ns - now);
+    if (host == nullptr) {
+      return; // head-of-line: everything waits
+    }
+    Upstream::LoadBalancerContext* context = head->context;
+    const bool retry = head->retry;
+    const int64_t remaining = head->deadline_unix_ns - now;
+    const int64_t waited = now - head->queued_unix_ns;
+    oracle_queue_.erase(head);
+    trace_.queueEvent(retry ? "retry_sent" : "sent", waited, remaining, host->address()->asString());
+    registerPending(context, host);
+    context->onAsyncHostSelection(std::move(host), "");
+  }
+}
+
+// The pick: among the healthy hosts the request has not tried (RetryElsewhere; all if that leaves none), the eligible
+// one with the least OracleEstimate, ties to the lowest backend index; commits inflight and last_send.
+Upstream::HostConstSharedPtr
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+PeakEwmaDeadlineLoadBalancer::oraclePick(Upstream::LoadBalancerContext* context, int64_t remaining_ns) {
+  const auto& host_sets = priority_set_.hostSetsPerPriority();
+  if (host_sets.empty() || host_sets[0]->healthyHosts().empty()) {
+    return nullptr;
+  }
+  const auto& hosts = host_sets[0]->healthyHosts();
+  std::vector<bool> excluded(hosts.size(), false);
+  size_t n_excluded = 0;
+  if (context != nullptr) {
+    for (size_t i = 0; i < hosts.size(); ++i) {
+      excluded[i] = context->shouldSelectAnotherHost(*hosts[i]);
+      n_excluded += excluded[i] ? 1 : 0;
+    }
+    if (n_excluded == hosts.size()) {
+      std::fill(excluded.begin(), excluded.end(), false);
+    }
+  }
+  const int64_t now_mono = monoNowNs();
+  std::vector<double> estimate(hosts.size(), OracleHost::kInfinity);
+  std::vector<bool> eligible(hosts.size(), false);
+  size_t chosen = hosts.size();
+  for (size_t i = 0; i < hosts.size(); ++i) {
+    auto pending = hosts[i]->typedLbPolicyData<PendingRequests>();
+    if (!pending.has_value() || !pending->oracle().initialized()) {
+      continue;
+    }
+    estimate[i] = pending->oracle().estimate(now_mono);
+    eligible[i] = !excluded[i] && pending->oracle().eligible(now_mono);
+    if (!eligible[i]) {
+      continue;
+    }
+    if (chosen == hosts.size() || estimate[i] < estimate[chosen] ||
+        (estimate[i] == estimate[chosen] &&
+         pending->oracle().index() <
+             hosts[chosen]->typedLbPolicyData<PendingRequests>()->oracle().index())) {
+      chosen = i;
+    }
+  }
+  if (chosen == hosts.size()) {
+    return nullptr;
+  }
+  hosts[chosen]->typedLbPolicyData<PendingRequests>()->oracle().commit(now_mono);
+  if (trace_.enabled()) { // only picks are traced (a refused head is re-tried every tick)
+    const uint64_t decision = next_decision_++;
+    for (size_t i = 0; i < hosts.size(); ++i) {
+      auto pending = hosts[i]->typedLbPolicyData<PendingRequests>();
+      const double inflight = pending.has_value() ? static_cast<double>(pending->oracle().inflight()) : 0.0;
+      const double est_ms = estimate[i] == OracleHost::kInfinity ? -1.0 : estimate[i] * 1e3;
+      trace_.eval(decision, "oracle", hosts[i]->address()->asString(), inflight, 0.0, est_ms, true, remaining_ns,
+                  eligible[i], i == chosen, est_ms);
+    }
+  }
+  return hosts[chosen];
 }
 
 } // namespace PeakEwma

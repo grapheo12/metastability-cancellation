@@ -75,6 +75,18 @@ envoy_cc_library(
     ],
 )
 
+# validation/envoy-god (cancellation testbed): the OracleFilter's per-host ScenarioMirror (pure logic).
+envoy_cc_library(
+    name = "oracle_lib",
+    srcs = ["oracle.cc"],
+    hdrs = ["oracle.h"],
+    visibility = ["//contrib/peak_ewma/load_balancing_policies/test:__pkg__"],
+    deps = [
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/types:optional",
+    ],
+)
+
 envoy_cc_library(
     name = "deadline_lb_lib",
     srcs = ["deadline_lb.cc"],
@@ -86,6 +98,7 @@ envoy_cc_library(
     ],
     deps = [
         ":bbr_lib",
+        ":oracle_lib",
         ":peak_ewma_lb_lib",
         ":token_bucket_lib",
         "//envoy/event:dispatcher_interface",
@@ -96,6 +109,7 @@ envoy_cc_library(
         "//envoy/stream_info:filter_state_interface",
         "//envoy/upstream:upstream_interface",
         "//source/common/protobuf:utility_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",

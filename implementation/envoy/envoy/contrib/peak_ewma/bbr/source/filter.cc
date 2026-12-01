@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
 #include "contrib/peak_ewma/bbr/source/filter.h"
 
 #include <chrono>
@@ -62,6 +62,10 @@ Http::FilterHeadersStatus BbrAttemptFilter::encodeHeaders(Http::ResponseHeaderMa
     return Http::FilterHeadersStatus::Continue;
   }
   const int64_t now = monoNowNs();
+  // Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+  if (pending->oracle().initialized()) {
+    pending->oracle().end(); // oracle_on_end: answered
+  }
   // Design: abstraction/ingress/load_balancer/design.md#hostrtprop
   pending->hostRtprop().sample(now - sent_mono_ns_, now, queue_clean_); // attempt_answered
   // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
@@ -81,6 +85,19 @@ Http::FilterHeadersStatus BbrAttemptFilter::encodeHeaders(Http::ResponseHeaderMa
 
 // Design: abstraction/ingress/load_balancer/design.md#attemptloss
 void BbrAttemptFilter::onDestroy() {
+  if (!sent_ && !resolved_) {
+    // Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+    // Picked but never sent (the request ended first): the upstream request still knows its host.
+    resolved_ = true;
+    const auto upstream = decoder_callbacks_->streamInfo().upstreamInfo();
+    if (upstream != nullptr && upstream->upstreamHost() != nullptr) {
+      auto pending = upstream->upstreamHost()->typedLbPolicyData<PendingRequests>();
+      if (pending.has_value() && pending->oracle().initialized()) {
+        pending->oracle().end(); // oracle_on_end: its request ended before the send
+      }
+    }
+    return;
+  }
   if (!sent_ || resolved_) {
     return;
   }
@@ -91,6 +108,10 @@ void BbrAttemptFilter::onDestroy() {
   }
   // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
   pending->queueRound().onEnd(); // leaves the attempts in progress; no answer, so no round
+  // Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+  if (pending->oracle().initialized()) {
+    pending->oracle().end(); // oracle_on_end: ended without an answer
+  }
   if (!bbr_) {
     return;
   }

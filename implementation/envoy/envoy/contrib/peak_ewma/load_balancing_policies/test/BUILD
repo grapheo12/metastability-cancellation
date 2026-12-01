@@ -113,3 +113,12 @@ envoy_cc_test(
         "//test/test_common:utility_lib",
     ],
 )
+
+# validation/envoy-god: the OracleFilter's ScenarioMirror and OracleHost.
+envoy_cc_test(
+    name = "oracle_test",
+    srcs = ["oracle_test.cc"],
+    deps = [
+        "//contrib/peak_ewma/load_balancing_policies/source:oracle_lib",
+    ],
+)

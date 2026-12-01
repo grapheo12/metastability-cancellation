@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
 // impl/envoy (cancellation testbed): tests of the TokenBucketFilter's TokenBucket and TokenRate (token_bucket.h),
 // the spec's worked examples.
 

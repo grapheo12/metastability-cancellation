@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -641,6 +641,113 @@ TEST_F(PeakEwmaDeadlineQueueProbeTest, HopelessDropUsesTheCleanRtprop) {
   auto doomed = request(399 * kMs);
   EXPECT_EQ(lb_->chooseHost(&doomed->context).host, nullptr); // 399 < min(400, 450)
   EXPECT_EQ(lb_->queueLength(), 0u);
+}
+
+// OracleFilter: host 0 and host 1 with the given single-state scenarios and worker counts.
+class PeakEwmaDeadlineOracleTest : public PeakEwmaDeadlineTest {
+protected:
+  void configure(uint64_t service0_us, uint64_t service1_us, uint32_t k) {
+    auto* oracle = config_.mutable_oracle();
+    oracle->set_seed(0);
+    const uint64_t services[2] = {service0_us, service1_us};
+    for (int i = 0; i < 2; ++i) {
+      auto* s = oracle->add_servers();
+      s->set_address("10.0.0." + std::to_string(i + 1) + ":8080");
+      s->set_worker_count(k);
+      s->set_stream(i);
+      auto* st = s->add_states();
+      st->set_name(services[i] == 0 ? "down" : "up");
+      st->set_service_us(services[i]);
+      st->set_stall(services[i] == 0);
+      auto* e = s->add_schedule();
+      e->set_at_ms(0);
+      e->set_state(st->name());
+    }
+    PeakEwmaDeadlineTest::SetUp();
+  }
+  void SetUp() override {} // each test calls configure
+  OracleHost& oracle(size_t i) { return hosts_[i]->typedLbPolicyData<PendingRequests>()->oracle(); }
+  void expectSent(Request& r, size_t i) {
+    EXPECT_CALL(r.context, onAsyncHostSelection(_, _))
+        .WillOnce([this, i](Upstream::HostConstSharedPtr&& host, std::string&&) { EXPECT_EQ(host, hosts_[i]); });
+  }
+};
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, LeastEstimateAmongEligibleAndPacing) {
+  configure(1600000, 400000, 10); // host 0 crawls (1.6 s), host 1 is fast (0.4 s)
+  auto a = request(4000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&a->context).host, hosts_[1]); // least OracleEstimate
+  auto b = request(4000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&b->context).host, hosts_[0]); // host 1 paced (40 ms): the only eligible one
+  Event::MockTimer* timer = expectTimer();
+  auto c = request(4000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&c->context).host, nullptr); // both paced: waits
+  EXPECT_EQ(lb_->oracleQueueLength(), 1u);
+  advance(40);
+  expectSent(*c, 1);
+  timer->invokeCallback();
+  EXPECT_EQ(lb_->oracleQueueLength(), 0u);
+  EXPECT_EQ(oracle(1).inflight(), 2u);
+  EXPECT_EQ(oracle(0).inflight(), 1u);
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, GateAndHeadOfLine) {
+  configure(400000, 400000, 1);
+  auto a = request(9000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&a->context).host, hosts_[0]); // tie: the lower index
+  auto b = request(9000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&b->context).host, hosts_[1]);
+  Event::MockTimer* timer = expectTimer();
+  auto c = request(9000 * kMs);
+  auto d = request(9000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&c->context).host, nullptr); // gate: inflight 1 = k everywhere
+  EXPECT_EQ(lb_->chooseHost(&d->context).host, nullptr); // FIFO behind c
+  oracle(1).end();                                       // host 1 answered
+  advance(400);                                          // its pacing gap (400 ms div 1)
+  expectSent(*c, 1);
+  EXPECT_CALL(d->context, onAsyncHostSelection(_, _)).Times(0);
+  timer->invokeCallback();
+  EXPECT_EQ(lb_->oracleQueueLength(), 1u); // d waits: host 1 full again, host 0 still full
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, LateRetryIsSkippedNeverFailedAndLateFirstAttemptDropped) {
+  configure(400000, 400000, 1);
+  auto a = request(9000 * kMs);
+  auto b = request(9000 * kMs);
+  lb_->chooseHost(&a->context);
+  lb_->chooseHost(&b->context);
+  Event::MockTimer* timer = expectTimer();
+  auto retry = request(100 * kMs, 2); // an LbRetry
+  auto late = request(150 * kMs);
+  auto f = request(9000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&retry->context).host, nullptr);
+  EXPECT_EQ(lb_->chooseHost(&late->context).host, nullptr);
+  EXPECT_EQ(lb_->chooseHost(&f->context).host, nullptr);
+  advance(400);
+  oracle(0).end();
+  EXPECT_CALL(retry->context, onAsyncHostSelection(_, _)).Times(0); // late: skipped, stays until its request ends
+  EXPECT_CALL(late->context, onAsyncHostSelection(_, _))
+      .WillOnce([](Upstream::HostConstSharedPtr&& host, std::string&& details) {
+        EXPECT_EQ(host, nullptr);
+        EXPECT_EQ(details, std::string(kDroppedDetails));
+      });
+  expectSent(*f, 0);
+  timer->invokeCallback();
+  EXPECT_EQ(lb_->oracleQueueLength(), 1u); // the late retry
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, StalledServerIsNeverPicked) {
+  configure(0, 400000, 10); // host 0 stalled from the start
+  auto a = request(4000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&a->context).host, hosts_[1]);
+  expectTimer();
+  auto b = request(4000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&b->context).host, nullptr); // host 1 paced, host 0 stalled
+  EXPECT_EQ(oracle(0).inflight(), 0u);
 }
 
 // TokenBucketFilter: slo 4 s, the other parameters at their defaults (init_r 50/s, max_tokens 10).

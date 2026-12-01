@@ -79,6 +79,54 @@ message PeakEwmaDeadline {
   // (lb_filter = queue_rtprop_probe): a host whose attempts in progress are fewer than its worker count is kept, and
   // the RTprop is the minimum latency of attempts sent while a worker was free, unmeasured once older than 10 s.
   bool queue_probe = 10;
+
+  // OracleFilter (abstraction/ingress/load_balancer/design.md#oraclefilter), validation/envoy-god only: every request
+  // waits in one FIFO; the head goes to the server with a free worker and an open pacing slot whose known
+  // ServiceScenario gives the least service time. Replaces every other filter when set.
+  Oracle oracle = 11;
+}
+
+// The OracleFilter's knowledge of the servers (lb_oracle_scenarios, lb_oracle_seed, lb_oracle_workers).
+message Oracle {
+  repeated OracleServer servers = 1;
+  uint64 seed = 2; // the servers' seed (MarkovSchedule draws)
+}
+
+// One server: its address (host:port, as in the cluster), worker count and ServiceScenario.
+message OracleServer {
+  string address = 1;
+  uint32 worker_count = 2;
+  repeated OracleState states = 3;
+  repeated OracleScheduleEntry schedule = 4; // a ScenarioSchedule, or empty with markov set
+  OracleMarkov markov = 5;
+  uint32 stream = 6;
+}
+
+message OracleState {
+  string name = 1;
+  uint64 service_us = 2;
+  bool stall = 3;
+}
+
+message OracleScheduleEntry {
+  uint64 at_ms = 1;
+  string state = 2;
+}
+
+message OracleMarkov {
+  string initial = 1;
+  uint64 step_ms = 2;
+  repeated OracleMarkovRow rows = 3; // one per state
+}
+
+message OracleMarkovRow {
+  string from = 1;
+  repeated OracleMarkovTarget targets = 2;
+}
+
+message OracleMarkovTarget {
+  string to = 1;
+  double p = 2;
 }
 
 // The BbrFilter's parameter (the Ingress's lb_bbr_init_cwnd). Every other value is a Linux constant.

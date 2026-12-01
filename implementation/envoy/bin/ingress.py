@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Source: abstraction/ingress/design.md (ingress v0.23.0)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
+# Source: abstraction/ingress/design.md (ingress v0.24.1)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
 # Source: abstraction/ingress/frontend/design.md (frontend v0.11.0)
 # Source: abstraction/ingress/retry_policy/design.md (retry_policy v0.8.0)
 # Source: abstraction/ingress/upstream_pool/design.md (upstream_pool v0.1.2)
@@ -29,6 +29,7 @@ deadline_mmk strategies, forward_mode relay, heartbeat_timeout_ms > 0 (no Heartb
 import argparse
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -43,8 +44,8 @@ import convert  # noqa: E402
 ENVOY = os.path.join(HERE, "..", "build", "envoy-static")
 LB_POLICIES = ("round_robin", "least_outstanding", "power_of_two", "ewma", "peak_ewma")
 LB_FILTERS = ("none", "deadline_mean", "deadline_mean_per_worker", "deadline_mean_queue_plus_share", "deadline_mmk",
-              "deadline_provisional_rtt", "queue_rtprop", "queue_rtprop_probe", "token_bucket", "bbr")
-PEAK_FILTERS = ("deadline_provisional_rtt", "queue_rtprop", "queue_rtprop_probe", "token_bucket", "bbr")  # need lb_policy peak_ewma
+              "deadline_provisional_rtt", "queue_rtprop", "queue_rtprop_probe", "token_bucket", "bbr", "oracle")
+PEAK_FILTERS = ("deadline_provisional_rtt", "queue_rtprop", "queue_rtprop_probe", "token_bucket", "bbr", "oracle")  # need lb_policy peak_ewma
 RETRY_POLICIES = ("none", "timeout", "anxious")
 # (flag, valid, error) of the TokenBucketFilter parameters, in the spec's validation order
 # (abstraction/ingress/design.md#configuration-validation).
@@ -78,7 +79,7 @@ def validate(args):
         fail(f"lb_filter {args.lb_filter} needs lb_policy peak_ewma")
     if args.lb_policy == "peak_ewma" and args.lb_filter not in ("none",) + PEAK_FILTERS:
         fail("lb_policy peak_ewma needs lb_filter none, deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, "
-             "token_bucket or bbr")
+             "token_bucket, bbr or oracle")
     if args.lb_policy != "peak_ewma":
         fail(f"lb_policy {args.lb_policy} is not supported by this implementation")
     try:
@@ -120,6 +121,7 @@ def validate(args):
     args.lb_hopeless_drop = args.lb_hopeless_drop == "true"
     if args.lb_hopeless_drop and args.lb_filter not in ("deadline_provisional_rtt", "queue_rtprop", "queue_rtprop_probe", "bbr"):
         fail("lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe or bbr")
+    validate_oracle(args)
     if args.lb_retry_policy not in RETRY_POLICIES:
         fail("lb_retry_policy must be one of none, timeout, anxious")
     if args.forward_mode not in ("relay", "hedge"):
@@ -130,6 +132,96 @@ def validate(args):
         fail(f"heartbeat_timeout_ms {args.heartbeat_timeout_ms} is not supported by this implementation")
     if args.cancel_rate > 0:
         fail(f"cancel_rate {args.cancel_rate:g} is not supported by this implementation")
+
+
+MAX_MS = (2**64 - 1) // 1_000_000
+MARKOV_ROW_TOLERANCE = 1e-9
+STATE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+# Design: abstraction/ingress/load_balancer/design.md#scenariomirror
+def scenario_error(v):
+    """service_scenario's validation (abstraction/server/service_scenario/design.md#servicescenario) of one parsed
+    JSON value: the error text, or None. The Ingress also requires the stream, which the runner always adds."""
+    def is_int(x, lo, hi):
+        return isinstance(x, int) and not isinstance(x, bool) and lo <= x <= hi
+    if not isinstance(v, dict):
+        return "service_scenario: not a JSON object"
+    for key in v:
+        if key not in ("states", "schedule", "markov", "stream"):
+            return f"service_scenario: unknown key {key}"
+    states = v.get("states")
+    if not isinstance(states, dict) or not states:
+        return "service_scenario: states must be a non-empty object"
+    for name, st in states.items():
+        if not STATE_NAME.fullmatch(name):
+            return f"service_scenario: bad state name {name}"
+        if not (st == {"stall": True} or (isinstance(st, dict) and list(st) == ["service_us"]
+                                           and is_int(st["service_us"], 1, 2**64 - 1))):
+            return f"service_scenario: state {name} needs service_us >= 1 or stall: true"
+    if ("schedule" in v) == ("markov" in v):
+        return "service_scenario: give exactly one of schedule and markov"
+    if "stream" not in v or not is_int(v["stream"], 0, 2**32 - 1):
+        return "service_scenario: bad stream"
+    if "schedule" in v:
+        sch = v["schedule"]
+        ok = isinstance(sch, list) and sch and all(
+            isinstance(e, list) and len(e) == 2 and is_int(e[0], 0, MAX_MS) and e[1] in states for e in sch)
+        if not ok or sch[0][0] != 0 or any(sch[i][0] >= sch[i + 1][0] for i in range(len(sch) - 1)):
+            return "service_scenario: bad schedule"
+        return None
+    m = v["markov"]
+    if not (isinstance(m, dict) and sorted(m) == ["initial", "p", "step_ms"] and m["initial"] in states
+            and is_int(m["step_ms"], 1, MAX_MS) and isinstance(m["p"], dict)):
+        return "service_scenario: bad markov"
+    for frm in states:
+        row = m["p"].get(frm)
+        if not (isinstance(row, dict) and all(t in states and isinstance(p, (int, float)) and not isinstance(p, bool)
+                                              and p >= 0 for t, p in row.items())
+                and abs(sum(row.values()) - 1) <= MARKOV_ROW_TOLERANCE):
+            return f"service_scenario: bad markov row {frm}"
+    if set(m["p"]) != set(states):
+        return "service_scenario: bad markov"
+    return None
+
+
+# Design: abstraction/ingress/design.md#configuration-validation
+def validate_oracle(args):
+    """The OracleFilter's parameters: all three with lb_filter oracle, none without; parsed into args."""
+    given = [n for n in ("lb_oracle_scenarios", "lb_oracle_seed", "lb_oracle_workers") if getattr(args, n) is not None]
+    if args.lb_filter != "oracle":
+        if given:
+            fail(f"{given[0]} needs lb_filter oracle")
+        return
+    for n in ("lb_oracle_scenarios", "lb_oracle_seed", "lb_oracle_workers"):
+        if getattr(args, n) is None:
+            fail(f"lb_filter oracle needs {n}")
+    n_backends = len(args.backends.split(","))
+    try:
+        scenarios = json.loads(args.lb_oracle_scenarios)
+    except ValueError:
+        scenarios = None
+    if not isinstance(scenarios, list) or len(scenarios) != n_backends:
+        fail("lb_oracle_scenarios must have one scenario per backend")
+    for i, sc in enumerate(scenarios):
+        err = scenario_error(sc)
+        if err is not None:
+            fail(f"lb_oracle_scenarios {i}: {err}")
+    args.lb_oracle_scenarios = scenarios
+    try:
+        seed = int(args.lb_oracle_seed, 10)
+    except ValueError:
+        seed = -1
+    if not 0 <= seed <= 2**64 - 1:
+        fail("lb_oracle_seed must be a u64")
+    args.lb_oracle_seed = seed
+    try:
+        workers = [int(w, 10) for w in args.lb_oracle_workers.split(",")]
+    except ValueError:
+        workers = []
+    if len(workers) != n_backends or not all(1 <= w <= 2**32 - 1 for w in workers):
+        fail("lb_oracle_workers must have one integer >= 1 per backend")
+    args.lb_oracle_workers = workers
 
 
 def parse(argv):
@@ -164,6 +256,9 @@ def parse(argv):
     a("--lb_tb_min_rate_frac", default="0.1")
     a("--lb_bbr_init_cwnd", default="10")
     a("--lb_hopeless_drop", default="false")
+    a("--lb_oracle_scenarios", default=None)
+    a("--lb_oracle_seed", default=None)
+    a("--lb_oracle_workers", default=None)
     args = p.parse_args(argv)
     validate(args)
     return args
@@ -197,7 +292,7 @@ def upstream_filters(args, backends):
         filters.append({"name": "envoy.filters.http.testbed_token_bucket", "typed_config": {
             "@type": "type.googleapis.com/envoy.extensions.filters.http.testbed_token_bucket.v3alpha."
                      "TestbedTokenBucket"}})
-    if args.lb_filter in ("bbr", "queue_rtprop", "queue_rtprop_probe") or args.lb_hopeless_drop:
+    if args.lb_filter in ("bbr", "queue_rtprop", "queue_rtprop_probe", "oracle") or args.lb_hopeless_drop:
         # Design: abstraction/ingress/load_balancer/design.md#deliveryratesample
         # Design: abstraction/ingress/load_balancer/design.md#hostrtprop
         # Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
@@ -231,6 +326,31 @@ def bbr_config(args):
         return {}
     # Design: abstraction/ingress/load_balancer/design.md#bbrfilter
     return {"bbr": {"init_cwnd": args.lb_bbr_init_cwnd}}
+
+
+ORACLE_TICK = "0.001s"  # ORACLE_TICK_MS: the OracleQueue's scan tick
+
+
+def oracle_config(args, backends):
+    """The peak_ewma_deadline oracle block (OracleFilter) and its 1 ms tick, or {} without lb_filter oracle."""
+    if args.lb_filter != "oracle":
+        return {}
+    # Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+    # Design: abstraction/ingress/load_balancer/design.md#scenariomirror
+    servers = []
+    for b, sc, k in zip(backends, args.lb_oracle_scenarios, args.lb_oracle_workers):
+        server = {"address": b, "worker_count": k, "stream": sc["stream"],
+                  "states": [{"name": n, "service_us": str(st.get("service_us", 0)), "stall": bool(st.get("stall"))}
+                             for n, st in sc["states"].items()]}
+        if "schedule" in sc:
+            server["schedule"] = [{"at_ms": str(at), "state": n} for at, n in sc["schedule"]]
+        else:
+            m = sc["markov"]
+            server["markov"] = {"initial": m["initial"], "step_ms": str(m["step_ms"]),
+                                "rows": [{"from": f, "targets": [{"to": t, "p": float(p)} for t, p in row.items()]}
+                                         for f, row in m["p"].items()]}
+        servers.append(server)
+    return {"oracle": {"servers": servers, "seed": str(args.lb_oracle_seed)}, "queue_tick": ORACLE_TICK}
 
 
 def queue_rtprop_config(args):
@@ -294,7 +414,8 @@ def envoy_config(args, backends, admin_port, access_log, upstream_log=None):
                              # Design: abstraction/ingress/load_balancer/design.md#filterprobe
                              **({"probe_tau": f"{args.lb_probe_tau_ms / 1000:.6f}s"} if args.lb_probe_tau_ms > 0 else {}),
                              **token_bucket_config(args), **bbr_config(args),
-                             **queue_rtprop_config(args), **hopeless_drop_config(args)}}}]}
+                             **queue_rtprop_config(args), **hopeless_drop_config(args),
+                             **oracle_config(args, backends)}}}]}
     router = {"name": "envoy.filters.http.router", "typed_config": {
         "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"}}
     if upstream_log is not None:  # one line per upstream attempt (forwards.csv)
@@ -378,6 +499,8 @@ def main():
     convert.write_json(envoy_config(args, backends, admin_port, access_log, upstream_log), cfg_path)
     # Design: abstraction/ingress/design.md#concurrency-model
     concurrency = os.environ.get("GOMAXPROCS") or str(os.cpu_count() or 1)
+    if args.lb_filter == "oracle":
+        concurrency = "1"  # ORACLE_WORKERS: one balancer, one OracleQueue
     env = dict(os.environ)
     trace_prefix = out + ".peak_ewma"
     if cluster_policy(args) in ("PEAK_EWMA", "PEAK_EWMA_DEADLINE") or anxious(args):  # trace (convert.merge_peak_ewma)

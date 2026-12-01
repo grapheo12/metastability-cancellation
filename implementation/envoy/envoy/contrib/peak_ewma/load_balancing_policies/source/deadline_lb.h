@@ -59,6 +59,7 @@
 #include "contrib/envoy/extensions/load_balancing_policies/peak_ewma_deadline/v3alpha/peak_ewma_deadline.pb.h"
 #include "contrib/peak_ewma/load_balancing_policies/source/peak_ewma_lb.h"
 #include "contrib/peak_ewma/load_balancing_policies/source/bbr.h"
+#include "contrib/peak_ewma/load_balancing_policies/source/oracle.h"
 #include "contrib/peak_ewma/load_balancing_policies/source/token_bucket.h"
 
 namespace Envoy {
@@ -68,6 +69,7 @@ namespace PeakEwma {
 
 using DeadlineConfig =
     envoy::extensions::load_balancing_policies::peak_ewma_deadline::v3alpha::PeakEwmaDeadline;
+using OracleConfig = envoy::extensions::load_balancing_policies::peak_ewma_deadline::v3alpha::Oracle;
 
 constexpr int64_t kDefaultQueueTickMilliseconds = 10;             // FILTER_QUEUE_TICK_MS
 constexpr absl::string_view kDefaultDeadlineHeader = "x-request-deadline"; // decimal Unix ns
@@ -164,6 +166,8 @@ struct PendingRequests : public Upstream::HostLbPolicyData {
   HostRtprop& hostRtprop() { return host_rtprop_; }
   // QueueRtpropFilter: this host's QueueRound (fed by the testbed_bbr upstream filter).
   QueueRound& queueRound() { return queue_round_; }
+  // OracleFilter: this host's ScenarioMirror and attempt counts (initialized when lb_filter = oracle).
+  OracleHost& oracle() { return oracle_; }
 
 private:
   mutable absl::Mutex mu_;
@@ -174,6 +178,7 @@ private:
   BbrState bbr_;
   HostRtprop host_rtprop_;
   QueueRound queue_round_;
+  OracleHost oracle_;
 };
 
 // A request's pending entries (one per host handed to it, retries included); removed from the hosts'
@@ -204,6 +209,7 @@ public:
   void scan();
   size_t queueLength() const { return queue_.size(); }
   size_t retryWaiters() const { return retry_waiters_.size(); }
+  size_t oracleQueueLength() const { return oracle_queue_.size(); }
 
 private:
   struct Entry {
@@ -212,6 +218,7 @@ private:
     int64_t queued_unix_ns;
     std::shared_ptr<bool> gone; // set by the handle's cancel(): the stream ended while waiting
     uint64_t refused{0};        // refused LB retries: picks refused so far (the first one included)
+    bool retry{false};          // OracleQueue: an LbRetry (never failed, skipped as head once late)
   };
 
   // The router's handle on a waiting request. cancel() only marks the entry; the next scan removes it.
@@ -227,9 +234,11 @@ private:
   // Attaches PendingRequests to hosts that do not have it yet.
   // With token parameters, also initializes each host's TokenBucket (once per host) at now_mono_ns; with a BBR
   // initial cwnd, each host's BbrState.
+  // With an Oracle config, each host whose address is one of its servers gets that server's OracleHost.
   static void addPendingDataToHosts(const Upstream::HostVector& hosts,
                                     const absl::optional<TokenParams>& token_params,
-                                    absl::optional<uint32_t> bbr_init_cwnd, int64_t now_mono_ns);
+                                    absl::optional<uint32_t> bbr_init_cwnd, int64_t now_mono_ns,
+                                    const absl::optional<OracleConfig>& oracle);
   // Records that host was handed to the request (its pending entry, until the request's stream ends).
   void registerPending(Upstream::LoadBalancerContext* context, const Upstream::HostConstSharedPtr& host);
   int64_t monoNowNs() const;
@@ -254,6 +263,11 @@ private:
   bool probeCoin(const Upstream::HostConstSharedPtr& host, int64_t now_mono, bool has_pending);
   Upstream::HostSelectionResponse enqueue(Upstream::LoadBalancerContext* context, int64_t deadline_unix_ns);
   Upstream::HostSelectionResponse waitAsRetry(Upstream::LoadBalancerContext* context, int64_t deadline_unix_ns);
+  // OracleFilter (abstraction/ingress/load_balancer/design.md#oraclefilter): admission, oracle_try, the pick.
+  Upstream::HostSelectionResponse oracleChoose(Upstream::LoadBalancerContext* context);
+  void oracleTry();
+  bool oracleHasHead(int64_t now_unix_ns) const;
+  Upstream::HostConstSharedPtr oraclePick(Upstream::LoadBalancerContext* context, int64_t remaining_ns);
 
   const Http::LowerCaseString deadline_header_;
   const std::chrono::milliseconds queue_tick_;
@@ -266,6 +280,8 @@ private:
   const bool hopeless_drop_; // HopelessDrop switch (lb_hopeless_drop)
   const bool queue_rtprop_;  // QueueRtpropFilter (lb_filter = queue_rtprop or queue_rtprop_probe)
   const bool queue_probe_;   // QueueProbe and CleanRtprop (lb_filter = queue_rtprop_probe)
+  const absl::optional<OracleConfig> oracle_; // OracleFilter (lb_filter = oracle)
+  std::list<Entry> oracle_queue_; // OracleQueue: first attempts and LbRetries, FIFO
   std::list<Entry> queue_;         // first attempts waiting (FilterWaitQueue, FIFO)
   std::list<Entry> retry_waiters_; // refused LB retries, re-checked every scan, never dropped
   Event::TimerPtr timer_; // created on the first enqueue, on this worker's dispatcher

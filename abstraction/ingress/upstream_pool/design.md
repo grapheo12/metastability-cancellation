@@ -82,6 +82,6 @@ Regenerate from the repository root with `python3 implementation/spec_tools/trac
 <!-- trace:begin -->
 | Design subsection | Implementation (file:line) |
 |---|---|
-| [UpstreamPool](#upstreampool) | [ingress.py:272](../../../implementation/envoy/bin/ingress.py#L272) |
-| [Get](#get) | [ingress.py:272](../../../implementation/envoy/bin/ingress.py#L272) |
+| [UpstreamPool](#upstreampool) | [ingress.py:392](../../../implementation/envoy/bin/ingress.py#L392) |
+| [Get](#get) | [ingress.py:392](../../../implementation/envoy/bin/ingress.py#L392) |
 <!-- trace:end -->

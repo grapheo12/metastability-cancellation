@@ -1,5 +1,5 @@
 // Source: abstraction/ingress/retry_policy/design.md (retry_policy v0.8.0)
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
 #include "contrib/peak_ewma/anxious/source/anxious_tracker.h"
 
 #include <algorithm>

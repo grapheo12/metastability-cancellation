@@ -1,5 +1,5 @@
-# Source: abstraction/ingress/design.md (ingress v0.23.0)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
+# Source: abstraction/ingress/design.md (ingress v0.24.1)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
 """Tests of the impl/envoy Ingress wrapper (bin/ingress.py): validation and the generated Envoy config."""
 import io
 import os
@@ -165,6 +165,59 @@ class QueueRtpropProbeFlag(unittest.TestCase):
         names = [f["name"] for f in cluster["typed_extension_protocol_options"][
             "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["http_filters"]]
         self.assertEqual(names, ["envoy.filters.http.testbed_bbr", "envoy.filters.http.upstream_codec"])
+
+
+class OracleFlags(unittest.TestCase):
+    SC = ('[{"states":{"fast":{"service_us":400000},"down":{"stall":true}},"schedule":[[0,"fast"],[43000,"down"]],'
+          '"stream":0},{"states":{"fast":{"service_us":400000},"down":{"stall":true}},"markov":{"initial":"fast",'
+          '"step_ms":1000,"p":{"fast":{"fast":0.95,"down":0.05},"down":{"down":0.7,"fast":0.3}}},"stream":1}]')
+
+    def oracle(self, scenarios=None, seed="0", workers="10,10"):
+        out = ["--lb_filter", "oracle"]
+        for flag, v in (("--lb_oracle_scenarios", self.SC if scenarios is None else scenarios),
+                        ("--lb_oracle_seed", seed), ("--lb_oracle_workers", workers)):
+            if v is not None:
+                out += [flag, v]
+        return BASE + out
+
+    # Design: abstraction/ingress/design.md#configuration-validation
+    def test_validation(self):
+        self.assertIsNone(error_of(self.oracle()))
+        self.assertEqual(error_of(self.oracle(seed=None)), "lb_filter oracle needs lb_oracle_seed")
+        self.assertEqual(error_of(BASE + ["--lb_filter", "bbr", "--lb_oracle_seed", "0"]),
+                         "lb_oracle_seed needs lb_filter oracle")
+        self.assertEqual(error_of(self.oracle(scenarios="[]")), "lb_oracle_scenarios must have one scenario per backend")
+        self.assertEqual(error_of(self.oracle(scenarios=self.SC.replace('"stream":1', '"stream":-1'))),
+                         "lb_oracle_scenarios 1: service_scenario: bad stream")
+        self.assertEqual(error_of(self.oracle(scenarios=self.SC.replace('[[0,"fast"],', '[[1,"fast"],'))),
+                         "lb_oracle_scenarios 0: service_scenario: bad schedule")
+        self.assertEqual(error_of(self.oracle(scenarios=self.SC.replace('"down":0.05', '"down":0.5'))),
+                         "lb_oracle_scenarios 1: service_scenario: bad markov row fast")
+        self.assertEqual(error_of(self.oracle(seed="-1")), "lb_oracle_seed must be a u64")
+        self.assertEqual(error_of(self.oracle(workers="10")), "lb_oracle_workers must have one integer >= 1 per backend")
+        self.assertEqual(error_of(self.oracle(workers="10,0")), "lb_oracle_workers must have one integer >= 1 per backend")
+        self.assertEqual(error_of(self.oracle() + ["--lb_hopeless_drop", "true"]),
+                         "lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, "
+                         "queue_rtprop_probe or bbr")
+
+    # Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+    def test_envoy_config(self):
+        args = ingress.parse(self.oracle())
+        backends = args.backends.split(",")
+        cluster = ingress.envoy_config(args, backends, 9901, "/dev/null")["static_resources"]["clusters"][0]
+        tc = cluster["load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]
+        self.assertEqual(tc["queue_tick"], "0.001s")
+        o = tc["oracle"]
+        self.assertEqual(o["seed"], "0")
+        self.assertEqual([s["address"] for s in o["servers"]], backends)
+        self.assertEqual([s["worker_count"] for s in o["servers"]], [10, 10])
+        self.assertEqual(o["servers"][0]["schedule"], [{"at_ms": "0", "state": "fast"}, {"at_ms": "43000", "state": "down"}])
+        self.assertEqual(o["servers"][0]["states"][1], {"name": "down", "service_us": "0", "stall": True})
+        self.assertEqual(o["servers"][1]["markov"]["step_ms"], "1000")
+        self.assertEqual(o["servers"][1]["stream"], 1)
+        names = [f["name"] for f in cluster["typed_extension_protocol_options"][
+            "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["http_filters"]]
+        self.assertIn("envoy.filters.http.testbed_bbr", names)  # feeds oracle_on_end
 
 
 if __name__ == "__main__":
