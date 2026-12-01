@@ -422,6 +422,7 @@ it would among `L`. Everything but the per-backend test is shared by the strateg
 | `token_bucket` (OptionalValue; needs `lb_policy = peak_ewma`) | its TokenBucket holds a whole token | not a deadline test: a per-backend rate limit adapted by AIMD; the PeakEwmaDeadline's choice and wait queues ([TokenBucketFilter](#tokenbucketfilter)) |
 | `bbr` (OptionalValue; needs `lb_policy = peak_ewma`) | its BbrState has room in the Cwnd and its PacingRate allows a send now | not a deadline test: BBR congestion control per backend, in requests; the PeakEwmaDeadline's choice and wait queues ([BbrFilter](#bbrfilter), [BbrAdmit](#bbradmit)) |
 | `queue_rtprop` (OptionalValue; needs `lb_policy = peak_ewma`) | `γ × (q_max + 1) ×` HostRtprop `<= T` | BBR's estimates without its control: the largest QueueWaves over 10 rounds and the 10 s minimum RTT; the PeakEwmaDeadline's choice and wait queues ([QueueRtpropFilter](#queuertpropfilter)) |
+| `queue_rtprop_probe` (OptionalValue; needs `lb_policy = peak_ewma`) | a free worker, or `γ × (q_max + 1) ×` CleanRtprop `<= T` | the QueueRtpropFilter with QueueProbe and CleanRtprop ([QueueProbe](#queueprobe), [CleanRtprop](#cleanrtprop)) |
 
 `n`, `k`, `e` and `T` are as defined in the [Model](#model): `outstanding`, `max(WorkerCount, 1)`, EwmaExecTime and
 `remaining_ns`.
@@ -659,7 +660,7 @@ answered now. It is not stored: it is computed at each decision and then forgott
 pending[s] = multiset of u64 (monotonic ns)   # PendingStarts: one per forward picked for s whose client request
                                               # has not ended yet; shared by all workers, under its own lock
 
-procedure pending_add(lb, s, request):        # at each pick that returns s, under deadline_provisional_rtt, queue_rtprop, token_bucket or bbr
+procedure pending_add(lb, s, request):        # at each pick that returns s, under deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, token_bucket or bbr
     t = monotonic_now_ns(); pending[s].insert(t); request.pending.append((s, t))
     last_sent[s] = t                            # LastSentTime (FilterProbe)
 
@@ -699,7 +700,7 @@ With 17 s left, the backend is kept at 70 s (8787 <= 17000) and refused at 80 s 
 ## PeakEwmaDeadline
 
 `lb_filter = deadline_provisional_rtt` (with `lb_policy = peak_ewma`) replaces the shared DeadlineFilter and
-FilterWaitQueue with its own **PeakEwmaDeadline** (also used by `queue_rtprop`, with the
+FilterWaitQueue with its own **PeakEwmaDeadline** (also used by `queue_rtprop` and `queue_rtprop_probe`, with the
 [QueueRtpropFilter](#queuertpropfilter)'s test): a filter over every backend, the lowest PeakEwmaCost among the kept
 ones, and one wait queue per Ingress worker. The RequestDeadline comes from the RequestDeadlineHeader
 ([../../protocol/design.md#requestdeadlineheader](../../protocol/design.md#requestdeadlineheader)).
@@ -711,6 +712,7 @@ function peak_ewma_deadline_choose(lb, L, remaining_ns):   # L after LiveSet, ex
     for s in L:
         (p, has_pending) = provisional_rtt(lb, s, now)
         if lb.filter == queue_rtprop:       ok = queue_rtprop_keep(lb, s, remaining_ns)   # QueueRtpropFilter
+        else if lb.filter == queue_rtprop_probe: ok = queue_probe_keep(lb, s, remaining_ns, now)   # QueueProbe
         else if remaining_ns is none:       ok = true                       # no RequestDeadline: never filtered
         else if remaining_ns <= 0:          ok = false                      # already late: no backend
         else if peak[s].rtt_ms <= 0 and not has_pending: ok = true          # unmeasured and idle: eligible
@@ -1496,17 +1498,19 @@ under its own lock.
 HOST_RTPROP_WINDOW_NS = 10 s                     # MIN_RTT_WINDOW_NS
 rtprop[s] = { min_rtt_ns: u64 or none = none, stamp_ns: u64 = 0, lock }
 
-procedure attempt_answered(lb, s, latency_ns, now):   # every answered attempt at s (response headers, any status)
+procedure attempt_answered(lb, s, latency_ns, now, clean):   # every answered attempt at s (response headers, any status)
     r = rtprop[s]
     expired = r.min_rtt_ns is not none and now > r.stamp_ns + HOST_RTPROP_WINDOW_NS
     if r.min_rtt_ns is none or latency_ns < r.min_rtt_ns or expired:
         r.min_rtt_ns = latency_ns; r.stamp_ns = now
+    if clean: clean_rtprop_sample(s, latency_ns, now)     # CleanRtprop (#cleanrtprop)
 ```
 
 - **Input.** `latency_ns` runs from the attempt's request being sent to its response headers (monotonic ns), as
   for the BbrFilter's RTT sample. The Frontend reports every answered attempt when `lb_hopeless_drop = true` or
-  `lb_filter = queue_rtprop`; an
-  attempt that ends without an answer reports nothing.
+  `lb_filter` is `queue_rtprop` or `queue_rtprop_probe`; an
+  attempt that ends without an answer reports nothing. `clean` is the CleanSample flag that `queue_on_send` returned
+  for the attempt ([QueueRtpropFilter](#queuertpropfilter)), `false` when it was not called.
 - **Expiry.** Without PROBE_RTT, nothing drains a queue on purpose. After 10 s the next answer replaces the value even
   if it is higher, so a backend whose service time rose is followed within 10 s plus one answer.
 
@@ -1519,13 +1523,15 @@ procedure attempt_answered(lb, s, latency_ns, now):   # every answered attempt a
 
 ## HopelessDrop
 
-With `lb_hopeless_drop = true` (`lb_filter` `deadline_provisional_rtt`, `queue_rtprop` or `bbr`), the **HopelessDrop** answers `503`
+With `lb_hopeless_drop = true` (`lb_filter` `deadline_provisional_rtt`, `queue_rtprop`, `queue_rtprop_probe` or `bbr`), the **HopelessDrop** answers `503`
 at once, at admission or at the next scan, a first attempt whose time left is below the RTprop of every backend,
 instead of waiting until its RequestDeadline: no backend could answer it in time even if it were sent now.
 
 ```
-function rtprop(lb, s):                          # BBR's RTprop under the BbrFilter, the HostRtprop otherwise
-    return lb.bbr[s].min_rtt_ns if lb.filter == bbr else rtprop[s].min_rtt_ns
+function rtprop(lb, s):                          # BBR's RTprop, the CleanRtprop, or the HostRtprop
+    if lb.filter == bbr: return lb.bbr[s].min_rtt_ns
+    if lb.filter == queue_rtprop_probe: return clean_rtprop(lb, s, monotonic_now_ns())   # none once stale
+    return rtprop[s].min_rtt_ns
 
 function hopeless(lb, remaining_ns):
     if not lb.hopeless_drop: return false
@@ -1594,12 +1600,13 @@ function queue_waves(lb, s):                      # binary64 or none
     n = lb.stats[s].outstanding.load()
     return float(max(n - q.k, 0)) / float(q.k)
 
-function queue_on_send(lb, s):                    # -> u64 tag; after the attempt counts in outstanding
+function queue_on_send(lb, s):                    # -> (u64 tag, boolean clean); after the attempt counts in outstanding
     q = qr[s]
     with q.lock:
         w = queue_waves(lb, s)
         if w is not none: minmax_running_max(q.q_max, QUEUE_WINDOW_ROUNDS, q.round, w)
-        return q.delivered                        # prior_delivered of this attempt
+        clean = q.k is none or lb.stats[s].outstanding.load() <= q.k   # CleanSample: it found a free worker
+        return (q.delivered, clean)               # prior_delivered of this attempt
 
 procedure queue_on_answer(lb, s, prior_delivered, worker_count):   # after the attempt left outstanding
     q = qr[s]                                     # worker_count: parse_worker_count of the answer, or none
@@ -1619,10 +1626,13 @@ function queue_rtprop_keep(lb, s, remaining_ns):  # the PeakEwmaDeadline's `ok` 
     return not (lb.filter_margin * (qr[s].q_max.value() + 1) * float(r) > float(remaining_ns))   # left to right
 ```
 
-- **Hooks.** The Frontend calls `queue_on_send` when an attempt's request is sent and keeps the tag with the attempt,
-  and `queue_on_answer` when its response headers arrive (whatever the status), with the answer's WorkerCount. An
+- **Hooks.** The Frontend calls `queue_on_send` when an attempt's request is sent and keeps the tag and the
+  CleanSample flag with the attempt, and `queue_on_answer` when its response headers arrive (whatever the status), with the answer's WorkerCount. An
   attempt that ends without an answer calls nothing: as in BBR, only answers advance `delivered`. Every answer also
-  feeds the HostRtprop (`attempt_answered`).
+  feeds the HostRtprop (`attempt_answered`, with the CleanSample flag).
+- **CleanSample.** An attempt is a **CleanSample** when, counted in `outstanding`, it is at most `k`: a worker was
+  free for it, so its latency holds no wait in the backend's queue (from this Ingress's view). Before the first
+  WorkerCount every attempt is one. Only `queue_rtprop_probe` uses it ([CleanRtprop](#cleanrtprop)).
 - **Every answer counts.** Unlike BBR's `update_bw`, which needs a valid rate sample, every answer may end a round.
 - **Unknown WorkerCount.** Until a first answer carries one, no QueueWaves is sampled and `s` is kept, as an
   unmeasured backend; WorkerCount is fixed for a server, so later answers only confirm it.
@@ -1632,7 +1642,8 @@ function queue_rtprop_keep(lb, s, remaining_ns):  # the PeakEwmaDeadline's `ok` 
 - **Lockout.** A refused backend gets no new attempts, so once its in-flight attempts are answered no round can end
   and `q_max` stays at its peak: it stays refused until a FilterProbe (off by default) or an LbRetry reaches it. BBR
   avoids this with its pacing, which keeps sending and so keeps the rounds going; the QueueRtpropFilter measures
-  whether BBR's estimates do without it.
+  whether BBR's estimates do without it. `queue_rtprop_probe` adds [QueueProbe](#queueprobe) and
+  [CleanRtprop](#cleanrtprop) against it.
 - **Races.** `outstanding` is read under the backend's `qr` lock but changes without it; the filter is a heuristic,
   as the DeadlineFilter.
 
@@ -1656,6 +1667,93 @@ Worked example of the window: a sample of 9 in round 0, then one sample of 0 per
 | 3 | 0 | 9 | `dt = 3 > 2` with `s[1].t == s[0].t`: `s[1] = s[2] = (3, 0)` |
 | 4 to 10 | 0 | 9 | `0 >= s[1].v`: `s[1] = s[2] = (round, 0)`; `dt <= 10` |
 | 11 | 0 | 0 | `dt = 11 > 10`: shifted twice, `s = ((11, 0), (11, 0), (11, 0))` |
+
+## QueueProbe
+
+`lb_filter = queue_rtprop_probe` (OptionalValue; needs `lb_policy = peak_ewma`) is the
+[QueueRtpropFilter](#queuertpropfilter) with two changes against its lockout. The first is the **QueueProbe**: a
+backend with a free worker is kept whatever its estimates say, because a request sent there starts at once and its
+answer refreshes them. The second is the [CleanRtprop](#cleanrtprop) in place of the HostRtprop. Everything else
+(QueueWaves, rounds, `q_max`, the PeakEwmaDeadline's choice, wait queues, FilterMargin, FilterProbe, HopelessDrop) is
+the QueueRtpropFilter's.
+
+```
+function queue_probe_keep(lb, s, remaining_ns, now):   # the PeakEwmaDeadline's `ok` for s; binary64
+    if remaining_ns is none: return true          # no RequestDeadline: never filtered
+    if remaining_ns <= 0: return false            # already late
+    k = qr[s].k
+    if k is none: return true                     # unmeasured: eligible
+    if lb.stats[s].outstanding.load() < k: return true      # QueueProbe: a worker is free for this attempt
+    r = clean_rtprop(lb, s, now)
+    if r is none: return true                     # no CleanSample in the window: unmeasured, eligible
+    return not (lb.filter_margin * (qr[s].q_max.value() + 1) * float(r) > float(remaining_ns))   # left to right
+```
+
+- **Why it ends the lockout.** A refused backend gets no new attempts, so its `outstanding` falls as its attempts are
+  answered or end. Once it is below `k` the backend is kept again; the answers end rounds, so a stale `q_max` ages out
+  after `QUEUE_WINDOW_ROUNDS` rounds, and they are CleanSamples, so the CleanRtprop follows the backend's real service
+  time.
+- **Cost.** A stalled backend is sent up to `k` attempts at a time (against about `k × T / RTprop` under
+  `queue_rtprop`): its `outstanding` only falls when those attempts end (LbRetry, HedgeCancel or the client's end).
+- **Not FilterProbe.** The FilterProbe is a random, time-based probe of any refused backend; the QueueProbe is
+  deterministic and sends only where no queue builds. Both can be on.
+- **Races.** `outstanding` is read without a lock, so several workers may each see a free worker and send at once; the
+  backend then queues briefly, and those attempts are not CleanSamples.
+
+Worked example, `k = 10`, `γ = 1`, `T = 4_000_000_000` ns, `q_max = 9`:
+
+| `outstanding` | CleanRtprop | Kept | Check |
+|---|---|---|---|
+| 9 | 400_000_000 | yes | `9 < 10`: a free worker |
+| 9 | 3_500_000_000 | yes | `9 < 10`: the estimates are not read |
+| 10 | 400_000_000 | yes | `(9 + 1) × 4e8 = 4e9 <= 4e9` |
+| 10 | 500_000_000 | no | `10 × 5e8 = 5e9 > 4e9` |
+| 10 | none | yes | no CleanSample in the window |
+| 0, `T = 0` | any | no | already late |
+| any, `k` none | any | yes | unmeasured |
+
+## CleanRtprop
+
+The **CleanRtprop** of backend `s` is the HostRtprop's rule applied to its CleanSamples only
+([QueueRtpropFilter](#queuertpropfilter)), and read as none once its value is older than the window. A sample
+taken while the backend's workers were all busy carries the wait in its queue, which `q_max` already counts; the
+HostRtprop takes such a sample when its minimum expires, so a long queue was counted twice (once in `q_max + 1`, once
+in the RTprop). One per backend beside the HostRtprop, shared by all Ingress workers, under its own lock. Fed by
+`attempt_answered` under every filter; read only by `queue_rtprop_probe` (its test and its HopelessDrop).
+
+```
+clean[s] = { min_rtt_ns: u64 or none = none, stamp_ns: u64 = 0, lock }
+
+procedure clean_rtprop_sample(s, latency_ns, now):   # from attempt_answered, for a CleanSample
+    c = clean[s]
+    with c.lock:
+        expired = c.min_rtt_ns is not none and now > c.stamp_ns + HOST_RTPROP_WINDOW_NS
+        if c.min_rtt_ns is none or latency_ns < c.min_rtt_ns or expired:
+            c.min_rtt_ns = latency_ns; c.stamp_ns = now
+
+function clean_rtprop(lb, s, now):                # u64 or none
+    c = clean[s]
+    with c.lock:
+        if c.min_rtt_ns is none or now > c.stamp_ns + HOST_RTPROP_WINDOW_NS: return none   # stale: unmeasured
+        return c.min_rtt_ns
+```
+
+- **Stale is unmeasured.** With no CleanSample for 10 s (all workers busy, or no answers), the backend is unmeasured:
+  `queue_probe_keep` keeps it and the HopelessDrop drops nothing. The next CleanSample sets a new value, higher or
+  lower.
+- **A steady backend.** Its value is stamped only when it falls or expires, so it reads none from 10 s after the stamp
+  until the next CleanSample, one answer later under load.
+
+Worked example (`HOST_RTPROP_WINDOW_NS = 10 s`):
+
+| At | Event | CleanRtprop read after | Check |
+|---|---|---|---|
+| 0.4 s | CleanSample 400 ms | 400 ms, stamped 0.4 s | first sample |
+| 1 s | answer 3.5 s, not clean | 400 ms | not a CleanSample: HostRtprop only |
+| 2 s | CleanSample 390 ms | 390 ms, stamped 2 s | lower |
+| 12 s | read | 390 ms | `12 > 2 + 10` is false |
+| 12.1 s | read | none | `12.1 > 12`: stale |
+| 12.5 s | CleanSample 450 ms | 450 ms, stamped 12.5 s | expired: replaced although higher |
 
 ## PickLog
 

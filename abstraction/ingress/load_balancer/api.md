@@ -7,7 +7,7 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | Parameter | Type / unit / constraint | Default | Meaning |
 |---|---|---|---|
 | `lb_policy` | `round_robin` \| `least_outstanding` \| `power_of_two` \| `ewma` \| `peak_ewma` (OptionalValue) | `least_outstanding` | The LbPolicy; `peak_ewma` uses PeakEwmaRtt and PeakEwmaCost ([design.md#peakewmartt](design.md#peakewmartt)) |
-| `lb_filter` | `none` \| `deadline_mean` \| `deadline_mean_per_worker` \| `deadline_mean_queue_plus_share` \| `deadline_mmk` \| `deadline_provisional_rtt` \| `queue_rtprop` \| `token_bucket` \| `bbr` (OptionalValue) | `none` | The DeadlineFilter's DeadlineStrategy, or off ([design.md#deadlinefilter](design.md#deadlinefilter)); `deadline_provisional_rtt` needs `lb_policy = peak_ewma` and is the PeakEwmaDeadline ([design.md#peakewmadeadline](design.md#peakewmadeadline)); `token_bucket` (OptionalValue, needs `lb_policy = peak_ewma`) is the TokenBucketFilter: a per-backend token bucket whose refill rate adapts by AIMD ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)); `bbr` (OptionalValue, needs `lb_policy = peak_ewma`) is the BbrFilter: Linux BBR v1 per backend, in requests, with a Cwnd and a PacingRate ([design.md#bbrfilter](design.md#bbrfilter)); `queue_rtprop` (OptionalValue, needs `lb_policy = peak_ewma`) is the QueueRtpropFilter: the PeakEwmaDeadline keeping backends where `γ × (q_max + 1) ×` HostRtprop fits in the time left, `q_max` the largest QueueWaves over 10 rounds ([design.md#queuertpropfilter](design.md#queuertpropfilter)) |
+| `lb_filter` | `none` \| `deadline_mean` \| `deadline_mean_per_worker` \| `deadline_mean_queue_plus_share` \| `deadline_mmk` \| `deadline_provisional_rtt` \| `queue_rtprop` \| `queue_rtprop_probe` \| `token_bucket` \| `bbr` (OptionalValue) | `none` | The DeadlineFilter's DeadlineStrategy, or off ([design.md#deadlinefilter](design.md#deadlinefilter)); `deadline_provisional_rtt` needs `lb_policy = peak_ewma` and is the PeakEwmaDeadline ([design.md#peakewmadeadline](design.md#peakewmadeadline)); `token_bucket` (OptionalValue, needs `lb_policy = peak_ewma`) is the TokenBucketFilter: a per-backend token bucket whose refill rate adapts by AIMD ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)); `bbr` (OptionalValue, needs `lb_policy = peak_ewma`) is the BbrFilter: Linux BBR v1 per backend, in requests, with a Cwnd and a PacingRate ([design.md#bbrfilter](design.md#bbrfilter)); `queue_rtprop` (OptionalValue, needs `lb_policy = peak_ewma`) is the QueueRtpropFilter: the PeakEwmaDeadline keeping backends where `γ × (q_max + 1) ×` HostRtprop fits in the time left, `q_max` the largest QueueWaves over 10 rounds ([design.md#queuertpropfilter](design.md#queuertpropfilter)); `queue_rtprop_probe` (OptionalValue, needs `lb_policy = peak_ewma`) is the QueueRtpropFilter with QueueProbe and CleanRtprop: a backend with a free worker is always kept, and its RTprop comes only from attempts that found a free worker ([design.md#queueprobe](design.md#queueprobe)) |
 | `lb_filter_margin` | float, `>= 1`, finite | `1` | FilterMargin `γ` of the PeakEwmaDeadline: a backend is refused when `γ ×` its ProvisionalCurrentRtt exceeds the request's time left; `1` is the plain test. Used only by `lb_filter = deadline_provisional_rtt`, validated always ([design.md#peakewmadeadline](design.md#peakewmadeadline)) |
 | `lb_probe_tau_ms` | float, ms, `>= 0`, finite | `0` | FilterProbe `τ`: a backend the PeakEwmaDeadline refuses still gets the request with probability `1 − e^(−Δt/τ)` if it has nothing pending, Δt the time since it last got one; `0` turns probing off. Used only by `lb_filter = deadline_provisional_rtt`, validated always ([design.md#filterprobe](design.md#filterprobe)) |
 | `lb_tb_slo_ms` | float, ms, `> 0`, finite; required with `lb_filter = token_bucket` | `0` (unset) | TokenRate: the SLO an answered attempt's latency is judged against. Validated always (`0` or finite `> 0`), used only by `lb_filter = token_bucket` ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)) |
@@ -18,7 +18,7 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | `lb_tb_add_inc_frac` | float, `>= 0`, finite | `0.1` | TokenRate `add_inc_const = lb_tb_add_inc_frac × init_r`, added per fast answer, at most once per `lb_tb_slo_ms` ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)) |
 | `lb_tb_min_rate_frac` | float, `0 < x <= 1`, finite | `0.1` | TokenRate floor `r_min = lb_tb_min_rate_frac × init_r` ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)) |
 | `lb_bbr_init_cwnd` | u32, attempts, `>= 4` | `10` | BbrFilter initial Cwnd of every backend (Linux `TCP_INIT_CWND`). Validated always, used only by `lb_filter = bbr` ([design.md#bbrfilter](design.md#bbrfilter)) |
-| `lb_hopeless_drop` | `true` \| `false` | `false` | HopelessDrop: a waiting first attempt whose time left is below every backend's RTprop (BBR's, or the HostRtprop) is answered `503` at once. `true` needs `lb_filter` `deadline_provisional_rtt`, `queue_rtprop` or `bbr` ([design.md#hopelessdrop](design.md#hopelessdrop)) |
+| `lb_hopeless_drop` | `true` \| `false` | `false` | HopelessDrop: a waiting first attempt whose time left is below every backend's RTprop (BBR's, or the HostRtprop) is answered `503` at once. `true` needs `lb_filter` `deadline_provisional_rtt`, `queue_rtprop`, `queue_rtprop_probe` or `bbr` ([design.md#hopelessdrop](design.md#hopelessdrop)) |
 | `ewma_beta` | float, `0 <= ewma_beta <= 1` | `0.7` | Weight of the old value in each EwmaLatency update ([design.md#ewmalatency](design.md#ewmalatency)) |
 
 ## Constants
@@ -161,22 +161,33 @@ DeliveryRateSample, the BbrModel and the AttemptLoss recovery. See [design.md#bb
 [design.md#deliveryratesample](design.md#deliveryratesample), [design.md#bbrmodel](design.md#bbrmodel) and
 [design.md#attemptloss](design.md#attemptloss).
 
-### `attempt_answered(lb, s: u32, latency_ns: u64, now_ns: u64) -> nothing`
-With `lb_hopeless_drop = true` or `lb_filter = queue_rtprop`: an attempt at `s` got its response headers (whatever the status) `latency_ns` after
-its request was sent; updates `s`'s HostRtprop. Called by the Frontend. See [design.md#hostrtprop](design.md#hostrtprop).
+### `attempt_answered(lb, s: u32, latency_ns: u64, now_ns: u64, clean: boolean) -> nothing`
+With `lb_hopeless_drop = true` or `lb_filter` `queue_rtprop` or `queue_rtprop_probe`: an attempt at `s` got its response headers (whatever the status) `latency_ns` after
+its request was sent; updates `s`'s HostRtprop and, when `clean` (the CleanSample flag `queue_on_send` returned for
+the attempt; `false` when it was not called), its CleanRtprop. Called by the Frontend. See
+[design.md#hostrtprop](design.md#hostrtprop) and [design.md#cleanrtprop](design.md#cleanrtprop).
 
 ### `hopeless(lb, remaining_ns: i64) -> boolean`
 The HopelessDrop test used by `admit_peak` and `scan_peak`. See [design.md#hopelessdrop](design.md#hopelessdrop).
 
-### `queue_on_send(lb, s: u32) -> u64`, `queue_on_answer(lb, s: u32, prior_delivered: u64, worker_count: u32 | none) -> nothing`
-With `lb_filter = queue_rtprop`: the QueueRtpropFilter's view of each attempt at `s`. The Frontend calls `queue_on_send`
-when the attempt's request is sent (after it counts in `outstanding`) and keeps the returned tag; `queue_on_answer` when
+### `queue_on_send(lb, s: u32) -> (u64, boolean)`, `queue_on_answer(lb, s: u32, prior_delivered: u64, worker_count: u32 | none) -> nothing`
+With `lb_filter` `queue_rtprop` or `queue_rtprop_probe`: the QueueRtpropFilter's view of each attempt at `s`. The Frontend calls `queue_on_send`
+when the attempt's request is sent (after it counts in `outstanding`) and keeps the returned tag and CleanSample flag; `queue_on_answer` when
 its response headers arrive, whatever the status, with the answer's WorkerCount. They count rounds and update `s`'s
 windowed maximum QueueWaves. See [design.md#queuertpropfilter](design.md#queuertpropfilter).
 
 ### `queue_rtprop_keep(lb, s: u32, remaining_ns: i64 | none) -> boolean`
 The QueueRtpropFilter's test, used by the PeakEwmaDeadline in place of the ProvisionalCurrentRtt test. See
 [design.md#queuertpropfilter](design.md#queuertpropfilter).
+
+### `queue_probe_keep(lb, s: u32, remaining_ns: i64 | none, now_ns: u64) -> boolean`
+With `lb_filter = queue_rtprop_probe`: the QueueRtpropFilter's test with QueueProbe (a backend with a free worker is
+kept) and the CleanRtprop in place of the HostRtprop, used by the PeakEwmaDeadline. See
+[design.md#queueprobe](design.md#queueprobe).
+
+### `clean_rtprop(lb, s: u32, now_ns: u64) -> u64 | none`
+The CleanRtprop of `s`: its smallest CleanSample latency, or none when it has none or the smallest is older than
+10 s (`HOST_RTPROP_WINDOW_NS`). See [design.md#cleanrtprop](design.md#cleanrtprop).
 
 ### `bbr_choose(lb, worker, L, remaining_ns: i64 | none) -> u32 | Dropped`
 With `lb_filter = bbr`, the `choose` of the PeakEwmaDeadline's admission, LbRetry pick and scan: the lowest
