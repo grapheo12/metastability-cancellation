@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -327,7 +327,8 @@ PeakEwmaDeadlineLoadBalancer::PeakEwmaDeadlineLoadBalancer(
       token_params_(tokenParamsOf(config)), bbr_init_cwnd_(bbrInitCwndOf(config)),
       hopeless_drop_(config.hopeless_drop()), queue_rtprop_(config.queue_rtprop()),
       queue_probe_(config.queue_rtprop() && config.queue_probe()),
-      oracle_(config.has_oracle() ? absl::make_optional(config.oracle()) : absl::nullopt) {
+      oracle_(config.has_oracle() ? absl::make_optional(config.oracle()) : absl::nullopt),
+      oracle_edf_(config.has_oracle() && config.oracle().edf()) {
   for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
     addPendingDataToHosts(host_set->hosts(), token_params_, bbr_init_cwnd_, monoNowNs(), oracle_);
   }
@@ -827,8 +828,8 @@ PeakEwmaDeadlineLoadBalancer::oracleChoose(Upstream::LoadBalancerContext* contex
   const bool retry = isRetry(context);
   const int64_t now = nowUnixNs();
   const int64_t deadline_ns = deadline.value_or(std::numeric_limits<int64_t>::max()); // none: never late
-  if (!retry && deadline_ns - now <= 0) {
-    trace_.queueEvent("dropped", 0, deadline_ns - now, "");
+  if (!retry && (deadline_ns - now <= 0 || (deadline.has_value() && oracleHopeless(deadline_ns - now)))) {
+    trace_.queueEvent("dropped", 0, deadline_ns - now, ""); // late, or OracleHopeless
     return {nullptr, std::string(kDroppedDetails)};
   }
   if (!oracleHasHead(now)) {
@@ -865,7 +866,9 @@ void PeakEwmaDeadlineLoadBalancer::oracleTry() {
         it = oracle_queue_.erase(it);
         continue;
       }
-      if (!it->retry && remaining <= 0) { // a first attempt past its RequestDeadline: 503
+      const bool has_deadline = it->deadline_unix_ns != std::numeric_limits<int64_t>::max();
+      // A first attempt past its RequestDeadline, or OracleHopeless: 503.
+      if (!it->retry && (remaining <= 0 || (has_deadline && oracleHopeless(remaining)))) {
         Upstream::LoadBalancerContext* context = it->context;
         oracle_queue_.erase(it);
         trace_.queueEvent("dropped", waited, remaining, "");
@@ -875,9 +878,20 @@ void PeakEwmaDeadlineLoadBalancer::oracleTry() {
       }
       ++it;
     }
-    auto head = std::find_if(oracle_queue_.begin(), oracle_queue_.end(), [now](const Entry& e) {
-      return !(e.retry && e.deadline_unix_ns - now <= 0); // a late LbRetry is skipped, never failed
-    });
+    auto head = oracle_queue_.end();
+    for (auto e = oracle_queue_.begin(); e != oracle_queue_.end(); ++e) {
+      if (e->retry && e->deadline_unix_ns - now <= 0) {
+        continue; // a late LbRetry is skipped, never failed
+      }
+      if (head == oracle_queue_.end()) {
+        head = e; // FIFO: the oldest
+        if (!oracle_edf_) {
+          break;
+        }
+      } else if (e->deadline_unix_ns < head->deadline_unix_ns) {
+        head = e; // OracleEdf: the earliest deadline, ties in arrival order (none: int64 max, last)
+      }
+    }
     if (head == oracle_queue_.end()) {
       return;
     }
@@ -894,6 +908,29 @@ void PeakEwmaDeadlineLoadBalancer::oracleTry() {
     registerPending(context, host);
     context->onAsyncHostSelection(std::move(host), "");
   }
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+bool PeakEwmaDeadlineLoadBalancer::oracleHopeless(int64_t remaining_ns) {
+  if (!hopeless_drop_) {
+    return false;
+  }
+  const auto& host_sets = priority_set_.hostSetsPerPriority();
+  if (host_sets.empty()) {
+    return false;
+  }
+  const int64_t now_mono = monoNowNs();
+  double least = OracleHost::kInfinity;
+  for (const auto& host : host_sets[0]->healthyHosts()) {
+    auto pending = host->typedLbPolicyData<PendingRequests>();
+    if (pending.has_value() && pending->oracle().initialized()) {
+      least = std::min(least, pending->oracle().serviceNsAt(now_mono));
+    }
+  }
+  if (least == OracleHost::kInfinity) {
+    return false; // all stalled: a stall may end in time
+  }
+  return static_cast<double>(remaining_ns) < least;
 }
 
 // The pick: among the healthy hosts the request has not tried (RetryElsewhere; all if that leaves none), the eligible

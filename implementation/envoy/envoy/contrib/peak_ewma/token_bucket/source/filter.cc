@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
 #include "contrib/peak_ewma/token_bucket/source/filter.h"
 
 #include <chrono>

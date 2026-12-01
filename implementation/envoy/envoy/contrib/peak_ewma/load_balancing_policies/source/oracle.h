@@ -1,6 +1,6 @@
 #pragma once
 
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
 // validation/envoy-god (cancellation testbed): the OracleFilter's per-host state. A ScenarioMirror replays a server's
 // ServiceScenario (abstraction/server/service_scenario/design.md) on a clock armed at the Ingress's first send to it,
 // with the same seed and stream, so its MarkovSchedule draws are the server's. Pure logic: times are passed in.
@@ -85,6 +85,8 @@ public:
   bool eligible(int64_t now_ns);
   // oracle_estimate in seconds (+infinity while stalled).
   double estimate(int64_t now_ns);
+  // service_ns of the current state (+infinity while stalled), for OracleHopeless.
+  double serviceNsAt(int64_t now_ns);
   // The pick: arms the mirror on the first one, inflight + 1, last_send = now.
   void commit(int64_t now_ns);
   // oracle_on_end: inflight - 1, never below 0.

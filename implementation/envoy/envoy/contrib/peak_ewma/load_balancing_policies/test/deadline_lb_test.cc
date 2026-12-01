@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -646,9 +646,11 @@ TEST_F(PeakEwmaDeadlineQueueProbeTest, HopelessDropUsesTheCleanRtprop) {
 // OracleFilter: host 0 and host 1 with the given single-state scenarios and worker counts.
 class PeakEwmaDeadlineOracleTest : public PeakEwmaDeadlineTest {
 protected:
-  void configure(uint64_t service0_us, uint64_t service1_us, uint32_t k) {
+  void configure(uint64_t service0_us, uint64_t service1_us, uint32_t k, bool edf = false, bool hopeless = false) {
     auto* oracle = config_.mutable_oracle();
     oracle->set_seed(0);
+    oracle->set_edf(edf);
+    config_.set_hopeless_drop(hopeless);
     const uint64_t services[2] = {service0_us, service1_us};
     for (int i = 0; i < 2; ++i) {
       auto* s = oracle->add_servers();
@@ -737,6 +739,59 @@ TEST_F(PeakEwmaDeadlineOracleTest, LateRetryIsSkippedNeverFailedAndLateFirstAtte
   expectSent(*f, 0);
   timer->invokeCallback();
   EXPECT_EQ(lb_->oracleQueueLength(), 1u); // the late retry
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, EdfSendsTheRetryFirst) {
+  configure(400000, 400000, 1, /*edf=*/true);
+  auto a = request(9000 * kMs);
+  auto b = request(9000 * kMs);
+  lb_->chooseHost(&a->context); // host 0 full
+  lb_->chooseHost(&b->context); // host 1 full
+  Event::MockTimer* timer = expectTimer();
+  auto first5 = request(5000 * kMs);
+  auto first6 = request(6000 * kMs);
+  auto retry3 = request(3000 * kMs, 2);
+  lb_->chooseHost(&first5->context);
+  lb_->chooseHost(&first6->context);
+  lb_->chooseHost(&retry3->context);
+  EXPECT_EQ(lb_->oracleQueueLength(), 3u);
+  advance(400);
+  oracle(0).end(); // one worker free
+  expectSent(*retry3, 0); // earliest deadline first: the retry, although it arrived last
+  EXPECT_CALL(first5->context, onAsyncHostSelection(_, _)).Times(0);
+  EXPECT_CALL(first6->context, onAsyncHostSelection(_, _)).Times(0);
+  timer->invokeCallback();
+  EXPECT_EQ(lb_->oracleQueueLength(), 2u);
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, OracleHopelessDropsBelowTheLeastServiceTime) {
+  configure(0, 1600000, 10, /*edf=*/false, /*hopeless=*/true); // A stalled, B crawls (1.6 s)
+  auto doomed = request(1500 * kMs);
+  const auto r = lb_->chooseHost(&doomed->context);
+  EXPECT_EQ(r.host, nullptr);
+  EXPECT_EQ(r.cancelable, nullptr); // dropped at once, never queued
+  auto fits = request(1600 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&fits->context).host, hosts_[1]); // 1600 < 1600 is false
+  Event::MockTimer* timer = expectTimer();
+  auto waits = request(1700 * kMs); // host 1 paced (160 ms): waits
+  EXPECT_EQ(lb_->chooseHost(&waits->context).host, nullptr);
+  advance(150); // 1.55 s left < 1.6 s: dropped at the next tick
+  EXPECT_CALL(waits->context, onAsyncHostSelection(_, _))
+      .WillOnce([](Upstream::HostConstSharedPtr&& host, std::string&&) { EXPECT_EQ(host, nullptr); });
+  timer->invokeCallback();
+  EXPECT_EQ(lb_->oracleQueueLength(), 0u);
+  auto retry = request(10 * kMs, 2); // an LbRetry is never dropped
+  EXPECT_NE(lb_->chooseHost(&retry->context).cancelable, nullptr);
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, OracleHopelessNeverDropsWhenAllAreStalled) {
+  configure(0, 0, 10, /*edf=*/false, /*hopeless=*/true);
+  expectTimer();
+  auto r = request(10 * kMs);
+  EXPECT_NE(lb_->chooseHost(&r->context).cancelable, nullptr); // waits
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#oraclefilter

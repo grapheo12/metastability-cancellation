@@ -267,6 +267,8 @@ private:
   Upstream::HostSelectionResponse oracleChoose(Upstream::LoadBalancerContext* context);
   void oracleTry();
   bool oracleHasHead(int64_t now_unix_ns) const;
+  // OracleHopeless: with hopeless_drop, remaining_ns is below the least current service time of the hosts not stalled.
+  bool oracleHopeless(int64_t remaining_ns);
   Upstream::HostConstSharedPtr oraclePick(Upstream::LoadBalancerContext* context, int64_t remaining_ns);
 
   const Http::LowerCaseString deadline_header_;
@@ -281,6 +283,7 @@ private:
   const bool queue_rtprop_;  // QueueRtpropFilter (lb_filter = queue_rtprop or queue_rtprop_probe)
   const bool queue_probe_;   // QueueProbe and CleanRtprop (lb_filter = queue_rtprop_probe)
   const absl::optional<OracleConfig> oracle_; // OracleFilter (lb_filter = oracle)
+  const bool oracle_edf_;                     // OracleEdf (lb_oracle_queue = edf)
   std::list<Entry> oracle_queue_; // OracleQueue: first attempts and LbRetries, FIFO
   std::list<Entry> queue_;         // first attempts waiting (FilterWaitQueue, FIFO)
   std::list<Entry> retry_waiters_; // refused LB retries, re-checked every scan, never dropped

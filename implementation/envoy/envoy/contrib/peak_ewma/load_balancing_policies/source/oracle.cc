@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/oracle.h"
 
 #include <algorithm>
@@ -172,6 +172,11 @@ double OracleHost::estimate(int64_t now_ns) {
     return kInfinity;
   }
   return d / 1e9 + d2 / 1e9;
+}
+
+double OracleHost::serviceNsAt(int64_t now_ns) {
+  absl::MutexLock lock(&mu_);
+  return mirror_.has_value() ? serviceNs(mirror_->stateAt(now_ns)) : kInfinity;
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#oraclefilter

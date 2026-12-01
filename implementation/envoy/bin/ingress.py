@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Source: abstraction/ingress/design.md (ingress v0.24.1)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
+# Source: abstraction/ingress/design.md (ingress v0.25.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
 # Source: abstraction/ingress/frontend/design.md (frontend v0.11.0)
 # Source: abstraction/ingress/retry_policy/design.md (retry_policy v0.8.0)
 # Source: abstraction/ingress/upstream_pool/design.md (upstream_pool v0.1.2)
@@ -119,8 +119,10 @@ def validate(args):
     if args.lb_hopeless_drop not in ("true", "false"):
         fail("lb_hopeless_drop must be true or false")
     args.lb_hopeless_drop = args.lb_hopeless_drop == "true"
-    if args.lb_hopeless_drop and args.lb_filter not in ("deadline_provisional_rtt", "queue_rtprop", "queue_rtprop_probe", "bbr"):
-        fail("lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe or bbr")
+    if args.lb_hopeless_drop and args.lb_filter not in ("deadline_provisional_rtt", "queue_rtprop", "queue_rtprop_probe",
+                                                        "bbr", "oracle"):
+        fail("lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, bbr "
+             "or oracle")
     validate_oracle(args)
     if args.lb_retry_policy not in RETRY_POLICIES:
         fail("lb_retry_policy must be one of none, timeout, anxious")
@@ -188,7 +190,8 @@ def scenario_error(v):
 # Design: abstraction/ingress/design.md#configuration-validation
 def validate_oracle(args):
     """The OracleFilter's parameters: all three with lb_filter oracle, none without; parsed into args."""
-    given = [n for n in ("lb_oracle_scenarios", "lb_oracle_seed", "lb_oracle_workers") if getattr(args, n) is not None]
+    given = [n for n in ("lb_oracle_scenarios", "lb_oracle_seed", "lb_oracle_workers", "lb_oracle_queue")
+             if getattr(args, n) is not None]
     if args.lb_filter != "oracle":
         if given:
             fail(f"{given[0]} needs lb_filter oracle")
@@ -222,6 +225,10 @@ def validate_oracle(args):
     if len(workers) != n_backends or not all(1 <= w <= 2**32 - 1 for w in workers):
         fail("lb_oracle_workers must have one integer >= 1 per backend")
     args.lb_oracle_workers = workers
+    if args.lb_oracle_queue is None:
+        args.lb_oracle_queue = "fifo"
+    if args.lb_oracle_queue not in ("fifo", "edf"):
+        fail("lb_oracle_queue must be fifo or edf")
 
 
 def parse(argv):
@@ -259,6 +266,7 @@ def parse(argv):
     a("--lb_oracle_scenarios", default=None)
     a("--lb_oracle_seed", default=None)
     a("--lb_oracle_workers", default=None)
+    a("--lb_oracle_queue", default=None)
     args = p.parse_args(argv)
     validate(args)
     return args
@@ -350,7 +358,9 @@ def oracle_config(args, backends):
                                 "rows": [{"from": f, "targets": [{"to": t, "p": float(p)} for t, p in row.items()]}
                                          for f, row in m["p"].items()]}
         servers.append(server)
-    return {"oracle": {"servers": servers, "seed": str(args.lb_oracle_seed)}, "queue_tick": ORACLE_TICK}
+    # Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+    return {"oracle": {"servers": servers, "seed": str(args.lb_oracle_seed), "edf": args.lb_oracle_queue == "edf"},
+            "queue_tick": ORACLE_TICK}
 
 
 def queue_rtprop_config(args):

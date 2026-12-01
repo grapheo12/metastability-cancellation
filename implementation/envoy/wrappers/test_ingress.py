@@ -1,5 +1,5 @@
-# Source: abstraction/ingress/design.md (ingress v0.24.1)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.32.1)
+# Source: abstraction/ingress/design.md (ingress v0.25.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.33.0)
 """Tests of the impl/envoy Ingress wrapper (bin/ingress.py): validation and the generated Envoy config."""
 import io
 import os
@@ -99,7 +99,7 @@ class HopelessDropFlag(unittest.TestCase):
         self.assertEqual(error_of(BASE + ["--lb_hopeless_drop", "yes"]), "lb_hopeless_drop must be true or false")
         self.assertEqual(error_of(BASE + ["--lb_filter", "token_bucket", "--lb_tb_slo_ms", "4000",
                                           "--lb_hopeless_drop", "true"]),
-                         "lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe or bbr")
+                         "lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, bbr or oracle")
         self.assertIsNone(error_of(BASE + ["--lb_filter", "bbr", "--lb_hopeless_drop", "true"]))
 
     # Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
@@ -196,9 +196,11 @@ class OracleFlags(unittest.TestCase):
         self.assertEqual(error_of(self.oracle(seed="-1")), "lb_oracle_seed must be a u64")
         self.assertEqual(error_of(self.oracle(workers="10")), "lb_oracle_workers must have one integer >= 1 per backend")
         self.assertEqual(error_of(self.oracle(workers="10,0")), "lb_oracle_workers must have one integer >= 1 per backend")
-        self.assertEqual(error_of(self.oracle() + ["--lb_hopeless_drop", "true"]),
-                         "lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, "
-                         "queue_rtprop_probe or bbr")
+        self.assertIsNone(error_of(self.oracle() + ["--lb_hopeless_drop", "true"]))
+        self.assertIsNone(error_of(self.oracle() + ["--lb_oracle_queue", "edf"]))
+        self.assertEqual(error_of(self.oracle() + ["--lb_oracle_queue", "lifo"]), "lb_oracle_queue must be fifo or edf")
+        self.assertEqual(error_of(BASE + ["--lb_filter", "bbr", "--lb_oracle_queue", "edf"]),
+                         "lb_oracle_queue needs lb_filter oracle")
 
     # Design: abstraction/ingress/load_balancer/design.md#oraclefilter
     def test_envoy_config(self):
@@ -209,6 +211,12 @@ class OracleFlags(unittest.TestCase):
         self.assertEqual(tc["queue_tick"], "0.001s")
         o = tc["oracle"]
         self.assertEqual(o["seed"], "0")
+        self.assertFalse(o["edf"])
+        edf = ingress.parse(self.oracle() + ["--lb_oracle_queue", "edf", "--lb_hopeless_drop", "true"])
+        tc2 = ingress.envoy_config(edf, backends, 9901, "/dev/null")["static_resources"]["clusters"][0][
+            "load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]
+        self.assertTrue(tc2["oracle"]["edf"])
+        self.assertTrue(tc2["hopeless_drop"])
         self.assertEqual([s["address"] for s in o["servers"]], backends)
         self.assertEqual([s["worker_count"] for s in o["servers"]], [10, 10])
         self.assertEqual(o["servers"][0]["schedule"], [{"at_ms": "0", "state": "fast"}, {"at_ms": "43000", "state": "down"}])

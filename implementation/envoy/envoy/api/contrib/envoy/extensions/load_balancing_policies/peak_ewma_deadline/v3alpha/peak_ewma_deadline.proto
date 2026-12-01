@@ -90,6 +90,7 @@ message PeakEwmaDeadline {
 message Oracle {
   repeated OracleServer servers = 1;
   uint64 seed = 2; // the servers' seed (MarkovSchedule draws)
+  bool edf = 3;    // OracleEdf (lb_oracle_queue = edf): earliest deadline first; else arrival order
 }
 
 // One server: its address (host:port, as in the cluster), worker count and ServiceScenario.
