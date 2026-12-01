@@ -91,6 +91,7 @@ message Oracle {
   repeated OracleServer servers = 1;
   uint64 seed = 2; // the servers' seed (MarkovSchedule draws)
   bool edf = 3;    // OracleEdf (lb_oracle_queue = edf): earliest deadline first; else arrival order
+  uint32 gate = 4; // OracleGate (lb_oracle_gate): send while inflight < gate x worker_count; 0 means 1
 }
 
 // One server: its address (host:port, as in the cluster), worker count and ServiceScenario.

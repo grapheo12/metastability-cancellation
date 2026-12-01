@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.35.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
 // validation/envoy-god: ScenarioMirror and OracleHost against the spec's worked examples.
 #include <cstdint>
 
@@ -90,6 +90,26 @@ TEST(OracleHostTest, WorkedExample) {
   EXPECT_DOUBLE_EQ(o.estimate(81 * kS), 1.6);
   o.end();
   EXPECT_EQ(o.inflight(), 0u); // never below 0
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST(OracleHostTest, GateTwoWorkedExample) {
+  ScenarioSpec spec;
+  spec.states = {{"fast", 400000, false}, {"down", 0, true}, {"crawl", 1600000, false}};
+  spec.schedule = {{0, 0}, {60 * kS, 1}, {80 * kS, 2}};
+  OracleHost o;
+  o.init(0, 10, spec, 0, /*gate=*/2);
+  for (int i = 0; i < 15; ++i) {
+    o.commit(900 * kMs); // armed at 0.9 s; t below counts from the arm
+  }
+  EXPECT_TRUE(o.eligible(1900 * kMs));          // 15 < 20
+  EXPECT_DOUBLE_EQ(o.estimate(1900 * kMs), 0.8); // workers full: 0.4 + 0.4
+  EXPECT_DOUBLE_EQ(o.estimate(900 * kMs + 59500 * kMs), 0.8);
+  EXPECT_EQ(o.estimate(900 * kMs + 59700 * kMs), OracleHost::kInfinity); // down at 60.1 s
+  for (int i = 0; i < 5; ++i) {
+    o.commit(1000 * kMs);
+  }
+  EXPECT_FALSE(o.eligible(5 * kS)); // 20 >= 2 x 10
 }
 
 } // namespace

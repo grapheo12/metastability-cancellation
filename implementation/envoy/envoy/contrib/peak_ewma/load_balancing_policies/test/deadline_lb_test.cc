@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.35.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -646,9 +646,11 @@ TEST_F(PeakEwmaDeadlineQueueProbeTest, HopelessDropUsesTheCleanRtprop) {
 // OracleFilter: host 0 and host 1 with the given single-state scenarios and worker counts.
 class PeakEwmaDeadlineOracleTest : public PeakEwmaDeadlineTest {
 protected:
-  void configure(uint64_t service0_us, uint64_t service1_us, uint32_t k, bool edf = false, bool hopeless = false) {
+  void configure(uint64_t service0_us, uint64_t service1_us, uint32_t k, bool edf = false, bool hopeless = false,
+                 uint32_t gate = 1) {
     auto* oracle = config_.mutable_oracle();
     oracle->set_seed(0);
+    oracle->set_gate(gate);
     oracle->set_edf(edf);
     config_.set_hopeless_drop(hopeless);
     const uint64_t services[2] = {service0_us, service1_us};
@@ -839,6 +841,27 @@ TEST_F(PeakEwmaDeadlineOracleTest, OracleFitStallsTheQueueRatherThanSendLate) {
   expectSent(*behind, 1); // next in order; B fits it
   timer->invokeCallback();
   EXPECT_EQ(lb_->oracleQueueLength(), 0u);
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, GateTwoQueuesOneWaveWhenItFits) {
+  configure(400000, 0, 1, /*edf=*/true, /*hopeless=*/false, /*gate=*/2); // A fast with 1 worker, B stalled
+  auto a = request(3000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&a->context).host, hosts_[0]); // free worker: 0.4 s
+  advance(400);                                             // pacing gap 400 ms div 1
+  Event::MockTimer* timer = expectTimer();
+  auto tight = request(700 * kMs); // worker busy: 0.8 s > 0.7 s
+  EXPECT_EQ(lb_->chooseHost(&tight->context).host, nullptr);
+  auto roomy = request(900 * kMs); // behind tight under EDF
+  EXPECT_EQ(lb_->chooseHost(&roomy->context).host, nullptr);
+  EXPECT_CALL(tight->context, onAsyncHostSelection(_, _)).Times(0);
+  EXPECT_CALL(roomy->context, onAsyncHostSelection(_, _)).Times(0);
+  timer->invokeCallback(); // the head does not fit: the queue stalls
+  testing::Mock::VerifyAndClearExpectations(&roomy->context);
+  oracle(0).end(); // a answered: a free worker again
+  expectSent(*tight, 0);
+  timer->invokeCallback();
+  EXPECT_EQ(oracle(0).inflight(), 1u);
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#oraclefilter

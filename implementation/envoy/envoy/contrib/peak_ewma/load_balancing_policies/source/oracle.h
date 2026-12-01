@@ -1,6 +1,6 @@
 #pragma once
 
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.35.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
 // validation/envoy-god (cancellation testbed): the OracleFilter's per-host state. A ScenarioMirror replays a server's
 // ServiceScenario (abstraction/server/service_scenario/design.md) on a clock armed at the Ingress's first send to it,
 // with the same seed and stream, so its MarkovSchedule draws are the server's. Pure logic: times are passed in.
@@ -78,10 +78,10 @@ private:
 class OracleHost {
 public:
   static constexpr double kInfinity = std::numeric_limits<double>::infinity();
-  void init(size_t index, uint32_t worker_count, ScenarioSpec spec, uint64_t seed);
+  void init(size_t index, uint32_t worker_count, ScenarioSpec spec, uint64_t seed, uint32_t gate = 1);
   bool initialized() const;
   size_t index() const;
-  // oracle_eligible: not stalled, inflight < k, and no send in the last service_ns div k.
+  // oracle_eligible: not stalled, inflight < gate x k (OracleGate), and no send in the last service_ns div k.
   bool eligible(int64_t now_ns);
   // oracle_estimate in seconds (+infinity while stalled).
   double estimate(int64_t now_ns);
@@ -100,6 +100,7 @@ private:
   absl::optional<ScenarioMirror> mirror_ ABSL_GUARDED_BY(mu_);
   size_t index_ ABSL_GUARDED_BY(mu_){0};
   uint32_t k_ ABSL_GUARDED_BY(mu_){1};
+  uint32_t gate_ ABSL_GUARDED_BY(mu_){1};
   uint32_t inflight_ ABSL_GUARDED_BY(mu_){0};
   absl::optional<int64_t> last_send_ns_ ABSL_GUARDED_BY(mu_);
 };

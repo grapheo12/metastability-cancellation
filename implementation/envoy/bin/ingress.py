@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Source: abstraction/ingress/design.md (ingress v0.25.2)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.35.0)
+# Source: abstraction/ingress/design.md (ingress v0.26.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
 # Source: abstraction/ingress/frontend/design.md (frontend v0.11.0)
 # Source: abstraction/ingress/retry_policy/design.md (retry_policy v0.8.0)
 # Source: abstraction/ingress/upstream_pool/design.md (upstream_pool v0.1.2)
@@ -190,8 +190,8 @@ def scenario_error(v):
 # Design: abstraction/ingress/design.md#configuration-validation
 def validate_oracle(args):
     """The OracleFilter's parameters: all three with lb_filter oracle, none without; parsed into args."""
-    given = [n for n in ("lb_oracle_scenarios", "lb_oracle_seed", "lb_oracle_workers", "lb_oracle_queue")
-             if getattr(args, n) is not None]
+    given = [n for n in ("lb_oracle_scenarios", "lb_oracle_seed", "lb_oracle_workers", "lb_oracle_queue",
+                         "lb_oracle_gate") if getattr(args, n) is not None]
     if args.lb_filter != "oracle":
         if given:
             fail(f"{given[0]} needs lb_filter oracle")
@@ -229,6 +229,13 @@ def validate_oracle(args):
         args.lb_oracle_queue = "fifo"
     if args.lb_oracle_queue not in ("fifo", "edf"):
         fail("lb_oracle_queue must be fifo or edf")
+    try:
+        gate = int(args.lb_oracle_gate if args.lb_oracle_gate is not None else "1", 10)
+    except ValueError:
+        gate = 0
+    if not 1 <= gate <= 2**32 - 1:
+        fail("lb_oracle_gate must be an integer >= 1")
+    args.lb_oracle_gate = gate
 
 
 def parse(argv):
@@ -267,6 +274,7 @@ def parse(argv):
     a("--lb_oracle_seed", default=None)
     a("--lb_oracle_workers", default=None)
     a("--lb_oracle_queue", default=None)
+    a("--lb_oracle_gate", default=None)
     args = p.parse_args(argv)
     validate(args)
     return args
@@ -359,7 +367,8 @@ def oracle_config(args, backends):
                                          for f, row in m["p"].items()]}
         servers.append(server)
     # Design: abstraction/ingress/load_balancer/design.md#oraclefilter
-    return {"oracle": {"servers": servers, "seed": str(args.lb_oracle_seed), "edf": args.lb_oracle_queue == "edf"},
+    return {"oracle": {"servers": servers, "seed": str(args.lb_oracle_seed), "edf": args.lb_oracle_queue == "edf",
+                       "gate": args.lb_oracle_gate},
             "queue_tick": ORACLE_TICK}
 
 

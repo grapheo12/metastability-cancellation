@@ -1,5 +1,5 @@
-# Source: abstraction/ingress/design.md (ingress v0.25.2)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.35.0)
+# Source: abstraction/ingress/design.md (ingress v0.26.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
 """Tests of the impl/envoy Ingress wrapper (bin/ingress.py): validation and the generated Envoy config."""
 import io
 import os
@@ -199,6 +199,10 @@ class OracleFlags(unittest.TestCase):
         self.assertIsNone(error_of(self.oracle() + ["--lb_hopeless_drop", "true"]))
         self.assertIsNone(error_of(self.oracle() + ["--lb_oracle_queue", "edf"]))
         self.assertEqual(error_of(self.oracle() + ["--lb_oracle_queue", "lifo"]), "lb_oracle_queue must be fifo or edf")
+        self.assertIsNone(error_of(self.oracle() + ["--lb_oracle_gate", "2"]))
+        self.assertEqual(error_of(self.oracle() + ["--lb_oracle_gate", "0"]), "lb_oracle_gate must be an integer >= 1")
+        self.assertEqual(error_of(BASE + ["--lb_filter", "bbr", "--lb_oracle_gate", "2"]),
+                         "lb_oracle_gate needs lb_filter oracle")
         self.assertEqual(error_of(BASE + ["--lb_filter", "bbr", "--lb_oracle_queue", "edf"]),
                          "lb_oracle_queue needs lb_filter oracle")
 
@@ -216,6 +220,10 @@ class OracleFlags(unittest.TestCase):
         tc2 = ingress.envoy_config(edf, backends, 9901, "/dev/null")["static_resources"]["clusters"][0][
             "load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]
         self.assertTrue(tc2["oracle"]["edf"])
+        self.assertEqual(o["gate"], 1)
+        g2 = ingress.parse(self.oracle() + ["--lb_oracle_gate", "2"])
+        self.assertEqual(ingress.envoy_config(g2, backends, 9901, "/dev/null")["static_resources"]["clusters"][0][
+            "load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]["oracle"]["gate"], 2)
         self.assertTrue(tc2["hopeless_drop"])
         self.assertEqual([s["address"] for s in o["servers"]], backends)
         self.assertEqual([s["worker_count"] for s in o["servers"]], [10, 10])
