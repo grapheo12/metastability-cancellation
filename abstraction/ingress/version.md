@@ -67,3 +67,4 @@
 | 0.20.1 | 2026-11-28T00:00:00Z | Child bump: load_balancer 0.26.0 (HedgeCancel) |
 | 0.20.2 | 2026-11-28T00:00:00Z | Child bump: load_balancer 0.27.0 (HopelessDrop) |
 | 0.21.0 | 2026-11-30T00:00:00Z | Parameter `lb_hopeless_drop` and its validation. Child bump: load_balancer 0.28.0 |
+| 0.22.0 | 2026-11-30T00:00:00Z | `lb_filter` value `queue_rtprop` (OptionalValue, needs `lb_policy = peak_ewma`); `lb_hopeless_drop` also with it. Child bump: load_balancer 0.29.0 |

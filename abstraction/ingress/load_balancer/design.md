@@ -421,6 +421,7 @@ it would among `L`. Everything but the per-backend test is shared by the strateg
 | `deadline_provisional_rtt` (OptionalValue; needs `lb_policy = peak_ewma`) | `γ ×` ProvisionalCurrentRtt `<= T` (`γ = lb_filter_margin`) | the backend's RTT average, as if its oldest pending forward answered now; its own choice and wait queues ([PeakEwmaDeadline](#peakewmadeadline)) |
 | `token_bucket` (OptionalValue; needs `lb_policy = peak_ewma`) | its TokenBucket holds a whole token | not a deadline test: a per-backend rate limit adapted by AIMD; the PeakEwmaDeadline's choice and wait queues ([TokenBucketFilter](#tokenbucketfilter)) |
 | `bbr` (OptionalValue; needs `lb_policy = peak_ewma`) | its BbrState has room in the Cwnd and its PacingRate allows a send now | not a deadline test: BBR congestion control per backend, in requests; the PeakEwmaDeadline's choice and wait queues ([BbrFilter](#bbrfilter), [BbrAdmit](#bbradmit)) |
+| `queue_rtprop` (OptionalValue; needs `lb_policy = peak_ewma`) | `γ × (q_max + 1) ×` HostRtprop `<= T` | BBR's estimates without its control: the largest QueueWaves over 10 rounds and the 10 s minimum RTT; the PeakEwmaDeadline's choice and wait queues ([QueueRtpropFilter](#queuertpropfilter)) |
 
 `n`, `k`, `e` and `T` are as defined in the [Model](#model): `outstanding`, `max(WorkerCount, 1)`, EwmaExecTime and
 `remaining_ns`.
@@ -658,7 +659,7 @@ answered now. It is not stored: it is computed at each decision and then forgott
 pending[s] = multiset of u64 (monotonic ns)   # PendingStarts: one per forward picked for s whose client request
                                               # has not ended yet; shared by all workers, under its own lock
 
-procedure pending_add(lb, s, request):        # at each pick that returns s, under deadline_provisional_rtt, token_bucket or bbr
+procedure pending_add(lb, s, request):        # at each pick that returns s, under deadline_provisional_rtt, queue_rtprop, token_bucket or bbr
     t = monotonic_now_ns(); pending[s].insert(t); request.pending.append((s, t))
     last_sent[s] = t                            # LastSentTime (FilterProbe)
 
@@ -698,7 +699,8 @@ With 17 s left, the backend is kept at 70 s (8787 <= 17000) and refused at 80 s 
 ## PeakEwmaDeadline
 
 `lb_filter = deadline_provisional_rtt` (with `lb_policy = peak_ewma`) replaces the shared DeadlineFilter and
-FilterWaitQueue with its own **PeakEwmaDeadline**: a filter over every backend, the lowest PeakEwmaCost among the kept
+FilterWaitQueue with its own **PeakEwmaDeadline** (also used by `queue_rtprop`, with the
+[QueueRtpropFilter](#queuertpropfilter)'s test): a filter over every backend, the lowest PeakEwmaCost among the kept
 ones, and one wait queue per Ingress worker. The RequestDeadline comes from the RequestDeadlineHeader
 ([../../protocol/design.md#requestdeadlineheader](../../protocol/design.md#requestdeadlineheader)).
 
@@ -708,7 +710,8 @@ function peak_ewma_deadline_choose(lb, L, remaining_ns):   # L after LiveSet, ex
     best = +infinity; keep = {}; probe = {}
     for s in L:
         (p, has_pending) = provisional_rtt(lb, s, now)
-        if remaining_ns is none:            ok = true                       # no RequestDeadline: never filtered
+        if lb.filter == queue_rtprop:       ok = queue_rtprop_keep(lb, s, remaining_ns)   # QueueRtpropFilter
+        else if remaining_ns is none:       ok = true                       # no RequestDeadline: never filtered
         else if remaining_ns <= 0:          ok = false                      # already late: no backend
         else if peak[s].rtt_ms <= 0 and not has_pending: ok = true          # unmeasured and idle: eligible
         else:                               ok = not (lb.filter_margin * p * 1e6 > float(remaining_ns))   # FilterMargin γ; products rounded left to right
@@ -1484,7 +1487,8 @@ Worked example, pacing at 99 req/s after 10 sends (`len_ns = floor(1e9 / 99) = 1
 ## HostRtprop
 
 The **HostRtprop** of backend `s` is its round-trip time without queueing, kept for the
-[HopelessDrop](#hopelessdrop) when the BbrFilter (which has its own RTprop) is not in use: the rule of BBR's
+[HopelessDrop](#hopelessdrop) when the BbrFilter (which has its own RTprop) is not in use, and for the
+[QueueRtpropFilter](#queuertpropfilter): the rule of BBR's
 `update_min_rtt` ([BbrModel](#bbrmodel)) alone, without PROBE_RTT. One per backend, shared by all Ingress workers,
 under its own lock.
 
@@ -1500,7 +1504,8 @@ procedure attempt_answered(lb, s, latency_ns, now):   # every answered attempt a
 ```
 
 - **Input.** `latency_ns` runs from the attempt's request being sent to its response headers (monotonic ns), as
-  for the BbrFilter's RTT sample. The Frontend reports every answered attempt when `lb_hopeless_drop = true`; an
+  for the BbrFilter's RTT sample. The Frontend reports every answered attempt when `lb_hopeless_drop = true` or
+  `lb_filter = queue_rtprop`; an
   attempt that ends without an answer reports nothing.
 - **Expiry.** Without PROBE_RTT, nothing drains a queue on purpose. After 10 s the next answer replaces the value even
   if it is higher, so a backend whose service time rose is followed within 10 s plus one answer.
@@ -1514,7 +1519,7 @@ procedure attempt_answered(lb, s, latency_ns, now):   # every answered attempt a
 
 ## HopelessDrop
 
-With `lb_hopeless_drop = true` (`lb_filter` `deadline_provisional_rtt` or `bbr`), the **HopelessDrop** answers `503`
+With `lb_hopeless_drop = true` (`lb_filter` `deadline_provisional_rtt`, `queue_rtprop` or `bbr`), the **HopelessDrop** answers `503`
 at once, at admission or at the next scan, a first attempt whose time left is below the RTprop of every backend,
 instead of waiting until its RequestDeadline: no backend could answer it in time even if it were sent now.
 
@@ -1543,6 +1548,95 @@ Worked example (two backends):
 | none, 450 ms | 10 ms | no | backend 0 unmeasured |
 | 400 ms, 450 ms | 3 s | no | waits as before |
 | 400 ms, 450 ms | 399 ms, `lb_hopeless_drop = false` | no | switched off |
+
+## QueueRtpropFilter
+
+`lb_filter = queue_rtprop` (OptionalValue; needs `lb_policy = peak_ewma`) is the [PeakEwmaDeadline](#peakewmadeadline)
+with BBR's two estimates in place of the RTT average: the **QueueRtpropFilter**. It keeps backend `s` when
+`γ × (q_max + 1) × RTprop <= T`, where `q_max` is the largest **QueueWaves** of `s` over the last
+`QUEUE_WINDOW_ROUNDS` rounds and RTprop is its [HostRtprop](#hostrtprop). There is no Cwnd, no pacing and no
+PROBE_RTT. Everything else is the PeakEwmaDeadline's: lowest PeakEwmaCost among the kept backends, the per-worker wait
+queues and retry lists, FilterMargin `γ` (`lb_filter_margin`), FilterProbe (`lb_probe_tau_ms`) and HopelessDrop.
+
+The **QueueWaves** of `s` is how many service times a new request waits there: the attempts beyond its workers,
+divided by its workers, `max(0, n − k) / k`, with `n` = `outstanding` (this Ingress's attempts in progress at `s`) and
+`k` its [WorkerCount](../../protocol/design.md#workercount). Rounds are counted per backend as in BBR's `update_bw`
+([BbrModel](#bbrmodel)): a round ends at the answer of an attempt sent after the previous round ended.
+
+```
+QUEUE_WINDOW_ROUNDS = 10                          # BW_WINDOW_ROUNDS
+qr[s] = { delivered: u64 = 0, next_round_delivered: u64 = 0, round: u64 = 0,
+          q_max: windowed max (minmax) of binary64 over rounds, reset to (0, 0),
+          k: u32 or none = none, lock }           # one per backend, shared by all Ingress workers
+
+function queue_waves(lb, s):                      # binary64 or none
+    q = qr[s]
+    if q.k is none: return none
+    n = lb.stats[s].outstanding.load()
+    return float(max(n - q.k, 0)) / float(q.k)
+
+function queue_on_send(lb, s):                    # -> u64 tag; after the attempt counts in outstanding
+    q = qr[s]
+    with q.lock:
+        w = queue_waves(lb, s)
+        if w is not none: minmax_running_max(q.q_max, QUEUE_WINDOW_ROUNDS, q.round, w)
+        return q.delivered                        # prior_delivered of this attempt
+
+procedure queue_on_answer(lb, s, prior_delivered, worker_count):   # after the attempt left outstanding
+    q = qr[s]                                     # worker_count: parse_worker_count of the answer, or none
+    with q.lock:
+        if worker_count is not none: q.k = worker_count
+        q.delivered = q.delivered + 1
+        if prior_delivered >= q.next_round_delivered:                  # a round has passed
+            q.next_round_delivered = q.delivered; q.round = q.round + 1
+        w = queue_waves(lb, s)
+        if w is not none: minmax_running_max(q.q_max, QUEUE_WINDOW_ROUNDS, q.round, w)
+
+function queue_rtprop_keep(lb, s, remaining_ns):  # the PeakEwmaDeadline's `ok` for s; binary64
+    if remaining_ns is none: return true          # no RequestDeadline: never filtered
+    if remaining_ns <= 0: return false            # already late
+    r = rtprop[s].min_rtt_ns; k = qr[s].k
+    if r is none or k is none: return true        # unmeasured: eligible
+    return not (lb.filter_margin * (qr[s].q_max.value() + 1) * float(r) > float(remaining_ns))   # left to right
+```
+
+- **Hooks.** The Frontend calls `queue_on_send` when an attempt's request is sent and keeps the tag with the attempt,
+  and `queue_on_answer` when its response headers arrive (whatever the status), with the answer's WorkerCount. An
+  attempt that ends without an answer calls nothing: as in BBR, only answers advance `delivered`. Every answer also
+  feeds the HostRtprop (`attempt_answered`).
+- **Every answer counts.** Unlike BBR's `update_bw`, which needs a valid rate sample, every answer may end a round.
+- **Unknown WorkerCount.** Until a first answer carries one, no QueueWaves is sampled and `s` is kept, as an
+  unmeasured backend; WorkerCount is fixed for a server, so later answers only confirm it.
+- **Rounds stop with the answers.** While `s` answers nothing no round ends, so `q_max` keeps its largest sample; the
+  sends still sample, so a stalled backend's `q_max` grows with its `outstanding` and it is refused once
+  `(q + 1) × RTprop > T`, about `n > k × T / RTprop`.
+- **Lockout.** A refused backend gets no new attempts, so once its in-flight attempts are answered no round can end
+  and `q_max` stays at its peak: it stays refused until a FilterProbe (off by default) or an LbRetry reaches it. BBR
+  avoids this with its pacing, which keeps sending and so keeps the rounds going; the QueueRtpropFilter measures
+  whether BBR's estimates do without it.
+- **Races.** `outstanding` is read under the backend's `qr` lock but changes without it; the filter is a heuristic,
+  as the DeadlineFilter.
+
+Worked example, `k = 40`, RTprop `400_000_000` ns, `γ = 1`, `T = 4_000_000_000` ns:
+
+| `q_max` (from `n`) | `(q_max + 1) × RTprop` | Kept | Check |
+|---|---|---|---|
+| 0 (`n = 40`) | 400_000_000 | yes | `max(0, 0) / 40 = 0` |
+| 2 (`n = 120`) | 1_200_000_000 | yes | `80 / 40 = 2` |
+| 9 (`n = 400`) | 4_000_000_000 | yes | `<=`: exactly fits |
+| 9.025 (`n = 401`) | 4_010_000_000 | no | `361 / 40 = 9.025` |
+| any, RTprop none or `k` none | — | yes | unmeasured |
+| 0, `γ = 2`, `T = 700_000_000` | 800_000_000 | no | `2 × 1 × 4e8 > 7e8` |
+
+Worked example of the window: a sample of 9 in round 0, then one sample of 0 per round:
+
+| Round | Sample | `q_max` after | Check |
+|---|---|---|---|
+| 0 | 9 | 9 | reset: `s = ((0, 9), (0, 9), (0, 9))` |
+| 1, 2 | 0 | 9 | `0 >= s[1].v` is false; `dt <= 10 / 4 = 2`: nothing changes |
+| 3 | 0 | 9 | `dt = 3 > 2` with `s[1].t == s[0].t`: `s[1] = s[2] = (3, 0)` |
+| 4 to 10 | 0 | 9 | `0 >= s[1].v`: `s[1] = s[2] = (round, 0)`; `dt <= 10` |
+| 11 | 0 | 0 | `dt = 11 > 10`: shifted twice, `s = ((11, 0), (11, 0), (11, 0))` |
 
 ## PickLog
 

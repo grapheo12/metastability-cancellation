@@ -7,7 +7,7 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | Parameter | Type / unit / constraint | Default | Meaning |
 |---|---|---|---|
 | `lb_policy` | `round_robin` \| `least_outstanding` \| `power_of_two` \| `ewma` \| `peak_ewma` (OptionalValue) | `least_outstanding` | The LbPolicy; `peak_ewma` uses PeakEwmaRtt and PeakEwmaCost ([design.md#peakewmartt](design.md#peakewmartt)) |
-| `lb_filter` | `none` \| `deadline_mean` \| `deadline_mean_per_worker` \| `deadline_mean_queue_plus_share` \| `deadline_mmk` \| `deadline_provisional_rtt` \| `token_bucket` \| `bbr` (OptionalValue) | `none` | The DeadlineFilter's DeadlineStrategy, or off ([design.md#deadlinefilter](design.md#deadlinefilter)); `deadline_provisional_rtt` needs `lb_policy = peak_ewma` and is the PeakEwmaDeadline ([design.md#peakewmadeadline](design.md#peakewmadeadline)); `token_bucket` (OptionalValue, needs `lb_policy = peak_ewma`) is the TokenBucketFilter: a per-backend token bucket whose refill rate adapts by AIMD ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)); `bbr` (OptionalValue, needs `lb_policy = peak_ewma`) is the BbrFilter: Linux BBR v1 per backend, in requests, with a Cwnd and a PacingRate ([design.md#bbrfilter](design.md#bbrfilter)) |
+| `lb_filter` | `none` \| `deadline_mean` \| `deadline_mean_per_worker` \| `deadline_mean_queue_plus_share` \| `deadline_mmk` \| `deadline_provisional_rtt` \| `queue_rtprop` \| `token_bucket` \| `bbr` (OptionalValue) | `none` | The DeadlineFilter's DeadlineStrategy, or off ([design.md#deadlinefilter](design.md#deadlinefilter)); `deadline_provisional_rtt` needs `lb_policy = peak_ewma` and is the PeakEwmaDeadline ([design.md#peakewmadeadline](design.md#peakewmadeadline)); `token_bucket` (OptionalValue, needs `lb_policy = peak_ewma`) is the TokenBucketFilter: a per-backend token bucket whose refill rate adapts by AIMD ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)); `bbr` (OptionalValue, needs `lb_policy = peak_ewma`) is the BbrFilter: Linux BBR v1 per backend, in requests, with a Cwnd and a PacingRate ([design.md#bbrfilter](design.md#bbrfilter)); `queue_rtprop` (OptionalValue, needs `lb_policy = peak_ewma`) is the QueueRtpropFilter: the PeakEwmaDeadline keeping backends where `γ × (q_max + 1) ×` HostRtprop fits in the time left, `q_max` the largest QueueWaves over 10 rounds ([design.md#queuertpropfilter](design.md#queuertpropfilter)) |
 | `lb_filter_margin` | float, `>= 1`, finite | `1` | FilterMargin `γ` of the PeakEwmaDeadline: a backend is refused when `γ ×` its ProvisionalCurrentRtt exceeds the request's time left; `1` is the plain test. Used only by `lb_filter = deadline_provisional_rtt`, validated always ([design.md#peakewmadeadline](design.md#peakewmadeadline)) |
 | `lb_probe_tau_ms` | float, ms, `>= 0`, finite | `0` | FilterProbe `τ`: a backend the PeakEwmaDeadline refuses still gets the request with probability `1 − e^(−Δt/τ)` if it has nothing pending, Δt the time since it last got one; `0` turns probing off. Used only by `lb_filter = deadline_provisional_rtt`, validated always ([design.md#filterprobe](design.md#filterprobe)) |
 | `lb_tb_slo_ms` | float, ms, `> 0`, finite; required with `lb_filter = token_bucket` | `0` (unset) | TokenRate: the SLO an answered attempt's latency is judged against. Validated always (`0` or finite `> 0`), used only by `lb_filter = token_bucket` ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)) |
@@ -18,7 +18,7 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | `lb_tb_add_inc_frac` | float, `>= 0`, finite | `0.1` | TokenRate `add_inc_const = lb_tb_add_inc_frac × init_r`, added per fast answer, at most once per `lb_tb_slo_ms` ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)) |
 | `lb_tb_min_rate_frac` | float, `0 < x <= 1`, finite | `0.1` | TokenRate floor `r_min = lb_tb_min_rate_frac × init_r` ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)) |
 | `lb_bbr_init_cwnd` | u32, attempts, `>= 4` | `10` | BbrFilter initial Cwnd of every backend (Linux `TCP_INIT_CWND`). Validated always, used only by `lb_filter = bbr` ([design.md#bbrfilter](design.md#bbrfilter)) |
-| `lb_hopeless_drop` | `true` \| `false` | `false` | HopelessDrop: a waiting first attempt whose time left is below every backend's RTprop (BBR's, or the HostRtprop) is answered `503` at once. `true` needs `lb_filter` `deadline_provisional_rtt` or `bbr` ([design.md#hopelessdrop](design.md#hopelessdrop)) |
+| `lb_hopeless_drop` | `true` \| `false` | `false` | HopelessDrop: a waiting first attempt whose time left is below every backend's RTprop (BBR's, or the HostRtprop) is answered `503` at once. `true` needs `lb_filter` `deadline_provisional_rtt`, `queue_rtprop` or `bbr` ([design.md#hopelessdrop](design.md#hopelessdrop)) |
 | `ewma_beta` | float, `0 <= ewma_beta <= 1` | `0.7` | Weight of the old value in each EwmaLatency update ([design.md#ewmalatency](design.md#ewmalatency)) |
 
 ## Constants
@@ -28,6 +28,7 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | `EWMA_INITIAL_LATENCY_NS` | `1_000_000` (1 ms) | Every backend's EwmaLatency before its first sample. Not 0, so that the `ewma` policy still weighs `outstanding` before any response |
 | `DEADLINE_FILTER_CONFIDENCE` | `0.99` | A backend passes the DeadlineFilter if the request finishes there in time with at least this probability ([design.md#deadlinefilter](design.md#deadlinefilter)) |
 | `DEADLINE_FILTER_MISS` | `0.01` | `1 - DEADLINE_FILTER_CONFIDENCE`: the largest allowed late probability |
+| `QUEUE_WINDOW_ROUNDS` | `10` | Rounds over which the QueueRtpropFilter takes the largest QueueWaves ([design.md#queuertpropfilter](design.md#queuertpropfilter)) |
 | `PEAK_EWMA_DECAY_MS` | `10_000` | `tau` of the PeakEwmaRtt's time-based weight ([design.md#peakewmartt](design.md#peakewmartt)) |
 | `PEAK_EWMA_AGGREGATION_MS` | `100` | New RTT samples are folded at most this often per Ingress worker |
 | `PEAK_EWMA_MAX_SAMPLES` | `1_000` | RTT samples kept per backend between two folds |
@@ -138,13 +139,13 @@ average at a later pick. Called by the Frontend when a forward's response header
 [design.md#peakewmartt](design.md#peakewmartt).
 
 ### `pending_add(lb, s: u32, request) -> nothing` and `pending_release(lb, request) -> nothing`
-With `lb_filter = deadline_provisional_rtt`, `token_bucket` or `bbr`: a pick for `s` records a PendingStart; the end of the client request
+With `lb_filter = deadline_provisional_rtt`, `queue_rtprop`, `token_bucket` or `bbr`: a pick for `s` records a PendingStart; the end of the client request
 (answered, dropped or reset) releases all of its own. See [design.md#provisionalcurrentrtt](design.md#provisionalcurrentrtt).
 
 ### `admit_peak(lb, worker, request, deadline: i64 | none)`, `retry_peak(lb, worker, request, deadline, exclude, avoid)`, `scan_peak(lb, worker)`
 The PeakEwmaDeadline's admission, LbRetry pick and 10 ms scan, with one wait queue and one retry list per Ingress
-worker; used in place of `admit` and `scan` when `lb_filter = deadline_provisional_rtt`, `token_bucket` or `bbr` (then with the
-TokenBucketFilter's or the BbrFilter's choice). See [design.md#peakewmadeadline](design.md#peakewmadeadline).
+worker; used in place of `admit` and `scan` when `lb_filter = deadline_provisional_rtt`, `queue_rtprop`, `token_bucket` or `bbr` (then with the
+QueueRtpropFilter's test, or the TokenBucketFilter's or the BbrFilter's choice). See [design.md#peakewmadeadline](design.md#peakewmadeadline).
 
 ### `token_rate_sample(lb, s: u32, latency_ns: u64) -> nothing`
 With `lb_filter = token_bucket`: adapts backend `s`'s TokenRate by AIMD. Called by the Frontend when an attempt's
@@ -161,11 +162,21 @@ DeliveryRateSample, the BbrModel and the AttemptLoss recovery. See [design.md#bb
 [design.md#attemptloss](design.md#attemptloss).
 
 ### `attempt_answered(lb, s: u32, latency_ns: u64, now_ns: u64) -> nothing`
-With `lb_hopeless_drop = true`: an attempt at `s` got its response headers (whatever the status) `latency_ns` after
+With `lb_hopeless_drop = true` or `lb_filter = queue_rtprop`: an attempt at `s` got its response headers (whatever the status) `latency_ns` after
 its request was sent; updates `s`'s HostRtprop. Called by the Frontend. See [design.md#hostrtprop](design.md#hostrtprop).
 
 ### `hopeless(lb, remaining_ns: i64) -> boolean`
 The HopelessDrop test used by `admit_peak` and `scan_peak`. See [design.md#hopelessdrop](design.md#hopelessdrop).
+
+### `queue_on_send(lb, s: u32) -> u64`, `queue_on_answer(lb, s: u32, prior_delivered: u64, worker_count: u32 | none) -> nothing`
+With `lb_filter = queue_rtprop`: the QueueRtpropFilter's view of each attempt at `s`. The Frontend calls `queue_on_send`
+when the attempt's request is sent (after it counts in `outstanding`) and keeps the returned tag; `queue_on_answer` when
+its response headers arrive, whatever the status, with the answer's WorkerCount. They count rounds and update `s`'s
+windowed maximum QueueWaves. See [design.md#queuertpropfilter](design.md#queuertpropfilter).
+
+### `queue_rtprop_keep(lb, s: u32, remaining_ns: i64 | none) -> boolean`
+The QueueRtpropFilter's test, used by the PeakEwmaDeadline in place of the ProvisionalCurrentRtt test. See
+[design.md#queuertpropfilter](design.md#queuertpropfilter).
 
 ### `bbr_choose(lb, worker, L, remaining_ns: i64 | none) -> u32 | Dropped`
 With `lb_filter = bbr`, the `choose` of the PeakEwmaDeadline's admission, LbRetry pick and scan: the lowest
