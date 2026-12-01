@@ -1,5 +1,5 @@
 # Tooling language: Python 3.11+ (shared tool implementation/scripts)
-# Source: abstraction/benchmark_runner/result_plotter/design.md (result_plotter v0.24.0)
+# Source: abstraction/benchmark_runner/result_plotter/design.md (result_plotter v0.25.0)
 """PointTable (all_points.csv), SweepPlots, ThroughputLatencyPlot, QueueLengthPlot and ForwardTimelinePlots,
 drawn as interactive HTML FigurePages with plotly."""
 
@@ -613,7 +613,8 @@ def availability_series(rows, slo_ns):
 
 # Design: abstraction/benchmark_runner/result_plotter/design.md#availabilityplot
 def availability_lines(output_dir, done, swept_keys):
-    """[(label, series, GcEvents | None, color index)] for the done points that have finished requests."""
+    """[(label, series, GcEvents | None, CapacityBound | None, color index)] for the done points that have finished
+    requests."""
     lines = []
     for row in sorted(done, key=lambda r: int(r["point"])):
         pdir = os.path.join(output_dir, "points", f"point_{int(row['point']):04d}")
@@ -627,8 +628,72 @@ def availability_lines(output_dir, done, swept_keys):
         instances = range(params.get("server_instances") or 1)
         gc = gc_events(pdir, instances, origin(pdir, "loadgen.summary.json"), t_end_s)  # GcOverlay
         label = ", ".join(f"{k}={_cell(row[k])}" for k in swept_keys) or f"point {row['point']}"
-        lines.append((label, s, gc, len(lines)))
+        lines.append((label, s, gc, capacity_bound(pdir, t_end_s), len(lines)))
     return lines
+
+
+def _steps_at(steps, x):
+    """The value of a step function [(x, v)] (sorted by x) at x: the last step at or before x, else the first."""
+    v = steps[0][1]
+    for sx, sv in steps:
+        if sx <= x:
+            v = sv
+    return v
+
+
+# Design: abstraction/benchmark_runner/result_plotter/design.md#capacitybound
+def capacity_bound(pdir, t_end_s):
+    """[(x_s, min(1, capacity / offered))] as a step function, or None (not a sleep workload, or values missing)."""
+    params = _read_json(os.path.join(pdir, "params.json")) or {}
+    s_args = dict((k, v) for k, v in params.get("server_args") or [])
+    g_args = dict((k, v) for k, v in params.get("loadgen_args") or [])
+    if s_args.get("workload") not in ("sleep", "sleep_constant") or not s_args.get("n_worker_threads"):
+        return None  # cpu_burn / message_buffer: cores, not workers, limit
+    workers = float(s_args["n_worker_threads"])
+    start = origin(pdir, "loadgen.summary.json")
+    scen = {}
+    for sc in params.get("scenarios") or []:
+        try:
+            j = json.loads(sc.get("service_scenario") or "")
+            scen[int(j["stream"])] = j
+        except (ValueError, KeyError, TypeError):
+            continue
+    caps = []
+    for k in range(params.get("server_instances") or 1):
+        path = os.path.join(pdir, f"server_{k}.scenario.csv")
+        if k in scen and os.path.exists(path) and start:  # ScenarioAssignment: capacity per ScenarioState
+            states = scen[k].get("states") or {}
+
+            def rate(name):
+                st = states.get(name) or {}
+                return 0.0 if st.get("stall") else workers * 1e6 / float(st["service_us"])
+            steps = []
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        steps.append(((int(r["unix_ns"]) - start) / 1e9, rate(r["state"])))
+                    except (KeyError, ValueError, TypeError):
+                        break
+            if not steps:
+                return None
+            caps.append(steps)
+        elif s_args.get("response_rate"):
+            base = workers * float(s_args["response_rate"])
+            fr = params.get("freeze") or {}
+            if fr.get("instance") == k and fr.get("freeze_after_ms"):  # WorkerFreeze, from the load generator's start
+                caps.append([(0.0, base), (fr["freeze_after_ms"] / 1000, 0.0)])
+            else:
+                caps.append([(0.0, base)])
+        else:
+            return None
+    if g_args.get("rate_schedule"):  # RateSchedule
+        offered = [(float(a), float(b)) for a, b in (item.split(":") for item in g_args["rate_schedule"].split(","))]
+    elif g_args.get("global_rate"):
+        offered = [(0.0, float(g_args["global_rate"]))]
+    else:
+        return None
+    xs = {0.0} | {min(max(x, 0.0), t_end_s) for steps in caps + [offered] for x, _ in steps}
+    return [(x, min(1.0, sum(_steps_at(c, x) for c in caps) / _steps_at(offered, x))) for x in sorted(xs)]
 
 
 # Design: abstraction/benchmark_runner/result_plotter/design.md#availabilityplot
@@ -640,16 +705,24 @@ def draw_availability(output_dir, done, swept_keys):
             os.remove(path)
         return
     fig = new_figure([f"availability per {AVAILABILITY_WINDOW_MS} ms of send time (ok within slo_ms of send / finished)"])
-    for label, s, _, color in lines:
+    for label, s, _, _, color in lines:
         add_line(fig, 1, (p[0] for p in s), (p[1] for p in s), label, "lines+markers", True,
                  color=palette_color(color))
     fig.update_traces(marker=dict(size=3), line=dict(width=1))
-    for label, _, gc, color in lines:
+    import plotly.graph_objects as go
+    for label, s, _, bound, color in lines:  # CapacityBound: dashed steps in the point's color
+        if bound:
+            xs = [b[0] for b in bound] + [s[-1][0] + AVAILABILITY_WINDOW_MS / 2000]
+            ys = [b[1] for b in bound] + [bound[-1][1]]
+            fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", name=f"{label} capacity bound", legendgroup=label,
+                                     line=dict(color=palette_color(color), dash="dash", width=1.5, shape="hv"),
+                                     hovertemplate=HOVER), row=1, col=1)
+    for label, _, gc, _, color in lines:
         if gc:
             add_gc_overlay(fig, 1, gc, label, palette_color(color), [0, 1])
     fig.update_xaxes(title_text="time since the load generator's run start (s)")
     fig.update_yaxes(title_text="availability", range=[0, 1.02])
-    fig.update_layout(title_text="availability", showlegend=len(lines) > 1)
+    fig.update_layout(title_text="availability", showlegend=len(lines) > 1 or any(b for _, _, _, b, _ in lines))
     save_page(fig, path)
 
 

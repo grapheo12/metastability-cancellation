@@ -1,5 +1,5 @@
 # Tooling language: Python 3.11+ (shared tool implementation/scripts)
-# Source: abstraction/benchmark_runner/result_plotter/design.md (result_plotter v0.24.0)
+# Source: abstraction/benchmark_runner/result_plotter/design.md (result_plotter v0.25.0)
 import csv
 import json
 import os
@@ -405,8 +405,8 @@ class AvailabilityPlotTest(unittest.TestCase):
             self.assertEqual(len(rows), 6)  # not_sent ignored
             self.assertEqual(plotter.availability_series(rows, 50_000_000), [(0.5, 2 / 4), (1.5, 1.0), (3.5, 0.0)])
             table, keys = plotter.build_table(out)
-            (label, s, gc, color), = plotter.availability_lines(out, table, keys)
-            self.assertEqual((label, gc, color), ("load_gen.global_rate=500", None, 0))   # no run_start: no overlay
+            (label, s, gc, bound, color), = plotter.availability_lines(out, table, keys)
+            self.assertEqual((label, gc, bound, color), ("load_gen.global_rate=500", None, None, 0))   # no overlay
 
     # Old CSVs (no in_stall_window column, as in test_worked_example) keep every
     # row; a current CSV skips the flagged StallWindowRequests.
@@ -456,6 +456,53 @@ class AvailabilityPlotTest(unittest.TestCase):
                 os.remove(os.path.join(pd(pid), "loadgen.requests.csv"))
             plotter.plot(out)
             self.assertFalse(os.path.exists(path))                                         # stale page removed
+
+
+class CapacityBoundTest(unittest.TestCase):
+    def point(self, out, server_args, loadgen_args, instances=2, freeze=None, scenarios=None, csvs=None):
+        pdir = os.path.join(out, "points", "point_0000")
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, "params.json"), "w") as f:
+            json.dump({"server_args": list(server_args.items()), "loadgen_args": list(loadgen_args.items()),
+                       "server_instances": instances, "freeze": freeze, "scenarios": scenarios or []}, f)
+        with open(os.path.join(pdir, "loadgen.summary.json"), "w") as f:
+            json.dump({"run_start_unix_ns": 10**18}, f)
+        for k, rows in (csvs or {}).items():
+            with open(os.path.join(pdir, f"server_{k}.scenario.csv"), "w") as f:
+                f.write("t_ns,unix_ns,state\n" + "".join(f"{t},{10**18 + t},{s}\n" for t, s in rows))
+        return pdir
+
+    # The worked example: 40 workers, 120 req/s.
+    # Design: abstraction/benchmark_runner/result_plotter/design.md#capacitybound
+    def test_worked_example(self):
+        states = {"fast": {"service_us": 400000}, "down": {"stall": True}, "crawl": {"service_us": 1600000},
+                  "near": {"service_us": 1250000}, "slow": {"service_us": 800000}}
+        sc = lambda k: {"name": f"s{k}", "service_scenario": json.dumps({"states": states, "schedule": [[0, "fast"]],
+                                                                         "stream": k})}
+        with tempfile.TemporaryDirectory() as out:
+            pdir = self.point(out, {"workload": "sleep_constant", "n_worker_threads": 40}, {"global_rate": 120},
+                              scenarios=[sc(0), sc(1)],
+                              csvs={0: [(0, "fast"), (10 * 10**9, "down"), (20 * 10**9, "crawl"),
+                                        (30 * 10**9, "near")],
+                                    1: [(0, "fast"), (30 * 10**9, "slow")]})
+            b = plotter.capacity_bound(pdir, 40.0)
+            self.assertEqual([x for x, _ in b], [0.0, 10.0, 20.0, 30.0])
+            self.assertEqual([round(v, 4) for _, v in b], [1.0, 0.8333, 1.0, 0.6833])   # 200, 100, 125, 82 req/s
+        with tempfile.TemporaryDirectory() as out:  # RateSchedule step to 200: both fast is exactly enough
+            pdir = self.point(out, {"workload": "sleep_constant", "n_worker_threads": 40, "response_rate": 2.5},
+                              {"global_rate": 120, "rate_schedule": "0:200,30:120"})
+            self.assertEqual(plotter.capacity_bound(pdir, 60.0), [(0.0, 1.0), (30.0, 1.0)])
+        with tempfile.TemporaryDirectory() as out:  # WorkerFreeze of instance 0 at 60 s
+            pdir = self.point(out, {"workload": "sleep_constant", "n_worker_threads": 40, "response_rate": 2.5},
+                              {"global_rate": 120}, freeze={"instance": 0, "freeze_after_ms": 60000})
+            self.assertEqual([(x, round(v, 4)) for x, v in plotter.capacity_bound(pdir, 120.0)],
+                             [(0.0, 1.0), (60.0, 0.8333)])
+        with tempfile.TemporaryDirectory() as out:  # CPU-bound workload, or nothing to compute from: none
+            pdir = self.point(out, {"workload": "cpu_burn", "n_worker_threads": 4, "response_rate": 100},
+                              {"global_rate": 120})
+            self.assertIsNone(plotter.capacity_bound(pdir, 10.0))
+            pdir = self.point(out, {"workload": "sleep_constant", "n_worker_threads": 40}, {"global_rate": 120})
+            self.assertIsNone(plotter.capacity_bound(pdir, 10.0))
 
 
 class StartSlackHistogramTest(unittest.TestCase):
