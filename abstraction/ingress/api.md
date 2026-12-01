@@ -37,6 +37,7 @@ or missing required parameters make the program exit non-zero with a one-line er
 | `lb_oracle_seed` | u64 | none | The servers' `seed`, for MarkovSchedule draws. Required with `lb_filter = oracle`, rejected otherwise ([load_balancer/design.md](load_balancer/design.md#scenariomirror)) |
 | `lb_oracle_workers` | comma-separated u32 `>= 1`, one per backend | none | Each server's `n_worker_threads` (`k`). Required with `lb_filter = oracle`, rejected otherwise ([load_balancer/design.md](load_balancer/design.md#oraclefilter)) |
 | `lb_oracle_queue` | `fifo` \| `edf` | `fifo` | The OracleQueue's order: arrival, or earliest RequestDeadline first (OracleEdf). Only with `lb_filter = oracle` ([load_balancer/design.md](load_balancer/design.md#oraclefilter)) |
+| `lb_oracle_gate` | integer `1 ..= 2^32-1` | `1` | OracleGate `g`: a server is sent requests only while `inflight < g × k`. Only with `lb_filter = oracle` ([load_balancer/design.md](load_balancer/design.md#oraclefilter)) |
 | `lb_retry_late_factor` | float, `>= 0` | `10` | `anxious` RetryPolicy: retry only if CurrentExpFinish exceeds this times the request's time left ([retry_policy/design.md](retry_policy/design.md#anxious)) |
 | `lb_retry_anxiety_ratio` | float, `>= 0` | `0.3` | `anxious` RetryPolicy: retry an attempt when moving it is expected to finish at least this fraction sooner than staying ([retry_policy/design.md](retry_policy/design.md#anxious)) |
 | `seed` | unsigned 64-bit integer | `0` | Base seed for the LoadBalancer's and the LoadCanceller's random choices |

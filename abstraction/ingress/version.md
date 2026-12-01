@@ -75,3 +75,4 @@
 | 0.25.0 | 2026-12-01T00:00:00Z | Parameter `lb_oracle_queue`; `lb_hopeless_drop` also with `oracle`. Child bump: load_balancer 0.33.0 |
 | 0.25.1 | 2026-12-01T00:00:00Z | Child bump: load_balancer 0.34.0 (RetryBypass) |
 | 0.25.2 | 2026-12-01T00:00:00Z | Child bump: load_balancer 0.35.0 (OracleFit) |
+| 0.26.0 | 2026-12-01T00:00:00Z | Parameter `lb_oracle_gate` and its validation. Child bump: load_balancer 0.36.0 |

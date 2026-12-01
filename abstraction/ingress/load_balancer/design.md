@@ -1771,8 +1771,10 @@ deployable policy: real servers do not publish their future.
   Its order is `lb_oracle_queue`: `fifo` (default, arrival order) or `edf` (**OracleEdf**: earliest RequestDeadline
   first, ties in arrival order, no RequestDeadline last). An LbRetry keeps its request's RequestDeadline, so under
   `edf` it goes ahead of the first attempts that arrived after its request.
-- **Gate.** A server with `inflight >= k` is never sent anything. `inflight` counts this Ingress's attempts in
-  progress at the server, from the pick to the answer or the end of the attempt.
+- **Gate.** A server with `inflight >= g × k` is never sent anything, `g` being the **OracleGate** `lb_oracle_gate`
+  (default 1: only to a free worker; 2: also one wave queued behind the workers). `inflight` counts this Ingress's
+  attempts in progress at the server, from the pick to the answer or the end of the attempt. With `g >= 2` a server
+  whose workers are all busy can be picked, and its OracleEstimate is two service times.
 - **Pacing.** A server is eligible only if nothing was sent to it in the last `service_ns / k`, its current service
   time divided by its workers: `1 / (k × current_service_rate)`.
 - **Choice.** The head of the OracleQueue goes to the eligible server with the least **OracleEstimate**. If no server
@@ -1799,7 +1801,7 @@ function oracle_eligible(s, now):
     o = orc[s]
     d = service_ns(mirror_state(o.mirror, now))
     if d is +infinity: return false                          # stalled: rate 0, no pacing slot ever opens
-    if o.inflight >= o.k: return false                       # gate
+    if o.inflight >= lb.oracle_gate * o.k: return false      # gate (OracleGate g; u64)
     gap_ns = d div o.k                                       # u64 floor: 1 / (k × current_service_rate)
     return o.last_send_ns is none or now - o.last_send_ns >= gap_ns
 
@@ -1879,10 +1881,19 @@ armed at `t = 0`:
 |---|---|---|---|---|---|
 | 1 s | 3 | 0.95 s | yes | 0.4 s | gap `400 ms div 10 = 40 ms`; `1 − 0.95 = 50 ms >= 40 ms` |
 | 1 s | 3 | 0.97 s | no | 0.4 s | `30 ms < 40 ms`: paced |
-| 1 s | 10 | 0.5 s | no | 0.8 s | gate; estimate `0.4 + 0.4` (else branch, never used for a pick) |
+| 1 s | 10 | 0.5 s | no | 0.8 s | gate `g = 1`; estimate `0.4 + 0.4` (else branch) |
 | 59.8 s | 10 | 59 s | no | +∞ | gate; at `59.8 + 0.4 = 60.2 s` the server is down |
 | 70 s | 0 | 59.9 s | no | +∞ | down: stalled |
 | 81 s | 0 | 59.9 s | yes | 1.6 s | crawl: gap `1.6 s div 10 = 160 ms` |
+
+The same server with OracleGate `g = 2`:
+
+| `t` | `inflight` | `last_send` | Eligible | OracleEstimate | Check |
+|---|---|---|---|---|---|
+| 1 s | 15 | 0.9 s | yes | 0.8 s | `15 < 20`; workers full: `0.4 + 0.4` |
+| 1 s | 20 | 0.9 s | no | 0.8 s | `20 >= 2 × 10` |
+| 59.5 s | 15 | 59 s | yes | 0.8 s | the rate at `59.9 s` is still fast |
+| 59.7 s | 15 | 59 s | yes | +∞ | the rate at `60.1 s` is 0 (down): never picked under OracleFit |
 
 Two servers both eligible at `t = 1 s`, A fast (0.4 s), B crawl (1.6 s): the head goes to A. Both fast: to the lower
 index.

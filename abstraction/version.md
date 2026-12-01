@@ -268,3 +268,4 @@
 | 0.77.1 | 2026-12-01T00:00:00Z | Child bump: benchmark_runner 0.28.0 (config 0.36.0) |
 | 0.77.2 | 2026-12-01T00:00:00Z | Glossary RetryBypass. Child bump: ingress 0.25.1 (load_balancer 0.34.0) |
 | 0.77.3 | 2026-12-01T00:00:00Z | Glossary OracleFit. Child bump: ingress 0.25.2 (load_balancer 0.35.0) |
+| 0.78.0 | 2026-12-01T00:00:00Z | Glossary OracleGate; `lb_oracle_gate`. Child bump: ingress 0.26.0 (load_balancer 0.36.0) |
