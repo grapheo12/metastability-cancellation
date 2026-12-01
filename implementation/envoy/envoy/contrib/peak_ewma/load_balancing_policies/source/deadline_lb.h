@@ -75,17 +75,29 @@ constexpr absl::string_view kDroppedDetails = "deadline_filter_dropped";
 constexpr absl::string_view kPendingFilterStateKey = "envoy.testbed.peak_ewma_deadline.pending";
 
 // HostRtprop: a host's minimum answered-attempt latency, replaced when lower or after 10 s (BBR's RTprop rule
-// without PROBE_RTT); the HopelessDrop's RTprop outside the BbrFilter.
+// without PROBE_RTT); the HopelessDrop's RTprop outside the BbrFilter. Beside it, under the same lock, the
+// CleanRtprop: the same rule over CleanSamples only, read as none once older than 10 s (queue_rtprop_probe).
 class HostRtprop {
 public:
   static constexpr int64_t kWindowNs = 10'000'000'000; // HOST_RTPROP_WINDOW_NS
-  void sample(int64_t latency_ns, int64_t now_ns);
+  // attempt_answered: clean is the attempt's CleanSample flag (queue_on_send).
+  void sample(int64_t latency_ns, int64_t now_ns, bool clean);
   absl::optional<int64_t> value() const;
+  // clean_rtprop: none when no CleanSample was taken or the smallest is older than kWindowNs.
+  absl::optional<int64_t> cleanValue(int64_t now_ns) const;
 
 private:
   mutable absl::Mutex mu_;
   absl::optional<int64_t> min_rtt_ns_ ABSL_GUARDED_BY(mu_);
   int64_t stamp_ns_ ABSL_GUARDED_BY(mu_){0};
+  absl::optional<int64_t> clean_min_rtt_ns_ ABSL_GUARDED_BY(mu_);
+  int64_t clean_stamp_ns_ ABSL_GUARDED_BY(mu_){0};
+};
+
+// What queue_on_send returns for an attempt.
+struct QueueSendTag {
+  uint64_t prior_delivered{0};
+  bool clean{false}; // CleanSample: counted in n, n <= k (or k unknown)
 };
 
 // QueueRtpropFilter: a host's rounds (counted as in BBR's update_bw, on every answer) and the windowed max over
@@ -94,8 +106,8 @@ private:
 class QueueRound {
 public:
   static constexpr uint64_t kWindowRounds = 10; // QUEUE_WINDOW_ROUNDS
-  // queue_on_send: the attempt now counts in n; returns its prior_delivered.
-  uint64_t onSend();
+  // queue_on_send: the attempt now counts in n; returns its prior_delivered and CleanSample flag.
+  QueueSendTag onSend();
   // queue_on_answer: the attempt left n; worker_count is the answer's WorkerCount, if any.
   void onAnswer(uint64_t prior_delivered, absl::optional<uint32_t> worker_count);
   // An attempt that ended without an answer: it leaves n, nothing else (only answers advance delivered).
@@ -120,6 +132,12 @@ private:
 // kept, a late one is not, and a host without an RTprop or a WorkerCount is kept (unmeasured).
 bool queueRtpropKeep(double margin, double q_max, absl::optional<int64_t> rtprop_ns,
                      absl::optional<uint32_t> worker_count, absl::optional<int64_t> remaining_ns);
+
+// queue_probe_keep: as queueRtpropKeep with the CleanRtprop, but a host whose attempts in progress are fewer than
+// its WorkerCount is kept (QueueProbe), and a host without a CleanRtprop is kept (unmeasured).
+bool queueProbeKeep(double margin, double q_max, absl::optional<int64_t> clean_rtprop_ns,
+                    absl::optional<uint32_t> worker_count, uint64_t inflight,
+                    absl::optional<int64_t> remaining_ns);
 
 // WorkerCount (abstraction/protocol/design.md#workercount): the x-worker-threads value, or none if it is not a
 // decimal integer in 1 ..= 2^32 - 1 without sign or leading zeros (never an error).
@@ -246,7 +264,8 @@ private:
   // BbrFilter initial cwnd; set iff the config has bbr (lb_filter = bbr).
   const absl::optional<uint32_t> bbr_init_cwnd_;
   const bool hopeless_drop_; // HopelessDrop switch (lb_hopeless_drop)
-  const bool queue_rtprop_;  // QueueRtpropFilter (lb_filter = queue_rtprop)
+  const bool queue_rtprop_;  // QueueRtpropFilter (lb_filter = queue_rtprop or queue_rtprop_probe)
+  const bool queue_probe_;   // QueueProbe and CleanRtprop (lb_filter = queue_rtprop_probe)
   std::list<Entry> queue_;         // first attempts waiting (FilterWaitQueue, FIFO)
   std::list<Entry> retry_waiters_; // refused LB retries, re-checked every scan, never dropped
   Event::TimerPtr timer_; // created on the first enqueue, on this worker's dispatcher

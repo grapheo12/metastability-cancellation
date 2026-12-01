@@ -1,5 +1,5 @@
-# Source: abstraction/ingress/design.md (ingress v0.22.1)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.30.0)
+# Source: abstraction/ingress/design.md (ingress v0.23.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
 """Tests of the impl/envoy Ingress wrapper (bin/ingress.py): validation and the generated Envoy config."""
 import io
 import os
@@ -99,7 +99,7 @@ class HopelessDropFlag(unittest.TestCase):
         self.assertEqual(error_of(BASE + ["--lb_hopeless_drop", "yes"]), "lb_hopeless_drop must be true or false")
         self.assertEqual(error_of(BASE + ["--lb_filter", "token_bucket", "--lb_tb_slo_ms", "4000",
                                           "--lb_hopeless_drop", "true"]),
-                         "lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop or bbr")
+                         "lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe or bbr")
         self.assertIsNone(error_of(BASE + ["--lb_filter", "bbr", "--lb_hopeless_drop", "true"]))
 
     # Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
@@ -144,6 +144,27 @@ class QueueRtpropFlag(unittest.TestCase):
         names2 = [f["name"] for f in c2["typed_extension_protocol_options"][
             "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["http_filters"]]
         self.assertIn("envoy.filters.http.testbed_bbr", names2)  # the filter feeds the QueueRound without HopelessDrop
+        self.assertNotIn("queue_probe", tc)
+
+
+class QueueRtpropProbeFlag(unittest.TestCase):
+    # Design: abstraction/ingress/design.md#configuration-validation
+    def test_validation(self):
+        self.assertIsNone(error_of(BASE + ["--lb_filter", "queue_rtprop_probe", "--lb_hopeless_drop", "true"]))
+        self.assertEqual(error_of(BASE + ["--lb_policy", "round_robin", "--lb_filter", "queue_rtprop_probe"]),
+                         "lb_filter queue_rtprop_probe needs lb_policy peak_ewma")
+
+    # Design: abstraction/ingress/load_balancer/design.md#queueprobe
+    def test_envoy_config(self):
+        args = ingress.parse(BASE + ["--lb_filter", "queue_rtprop_probe"])
+        cluster = ingress.envoy_config(args, args.backends.split(","), 9901, "/dev/null")["static_resources"][
+            "clusters"][0]
+        tc = cluster["load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]
+        self.assertTrue(tc["queue_rtprop"])
+        self.assertTrue(tc["queue_probe"])
+        names = [f["name"] for f in cluster["typed_extension_protocol_options"][
+            "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["http_filters"]]
+        self.assertEqual(names, ["envoy.filters.http.testbed_bbr", "envoy.filters.http.upstream_codec"])
 
 
 if __name__ == "__main__":

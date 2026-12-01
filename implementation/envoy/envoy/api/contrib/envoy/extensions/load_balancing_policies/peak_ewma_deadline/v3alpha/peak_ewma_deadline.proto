@@ -74,6 +74,11 @@ message PeakEwmaDeadline {
   // progress beyond its worker count, per worker, over the last 10 rounds (the testbed_bbr upstream filter reports
   // the sends and answers). probe_tau, waiting and hopeless_drop are as above.
   bool queue_rtprop = 9;
+
+  // QueueProbe and CleanRtprop (abstraction/ingress/load_balancer/design.md#queueprobe), only with queue_rtprop
+  // (lb_filter = queue_rtprop_probe): a host whose attempts in progress are fewer than its worker count is kept, and
+  // the RTprop is the minimum latency of attempts sent while a worker was free, unmeasured once older than 10 s.
+  bool queue_probe = 10;
 }
 
 // The BbrFilter's parameter (the Ingress's lb_bbr_init_cwnd). Every other value is a Linux constant.

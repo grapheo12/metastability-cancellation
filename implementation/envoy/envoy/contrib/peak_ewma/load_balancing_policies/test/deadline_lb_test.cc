@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.30.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -393,13 +393,13 @@ TEST(HostRtpropTest, WorkedExample) {
   constexpr int64_t kMsNs = 1'000'000;
   HostRtprop r;
   EXPECT_FALSE(r.value().has_value());
-  r.sample(400 * kMsNs, 400 * kMsNs);
+  r.sample(400 * kMsNs, 400 * kMsNs, false);
   EXPECT_EQ(*r.value(), 400 * kMsNs); // first sample
-  r.sample(450 * kMsNs, 1000 * kMsNs);
+  r.sample(450 * kMsNs, 1000 * kMsNs, false);
   EXPECT_EQ(*r.value(), 400 * kMsNs); // higher, not expired
-  r.sample(390 * kMsNs, 2000 * kMsNs);
+  r.sample(390 * kMsNs, 2000 * kMsNs, false);
   EXPECT_EQ(*r.value(), 390 * kMsNs); // lower, stamped 2 s
-  r.sample(500 * kMsNs, 12100 * kMsNs);
+  r.sample(500 * kMsNs, 12100 * kMsNs, false);
   EXPECT_EQ(*r.value(), 500 * kMsNs); // 12.1 > 2 + 10: expired
 }
 
@@ -411,7 +411,7 @@ protected:
     PeakEwmaDeadlineTest::SetUp();
   }
   void measure(size_t i, int64_t rtt_ms) {
-    hosts_[i]->typedLbPolicyData<PendingRequests>()->hostRtprop().sample(rtt_ms * kMs, mono_ns_);
+    hosts_[i]->typedLbPolicyData<PendingRequests>()->hostRtprop().sample(rtt_ms * kMs, mono_ns_, false);
   }
 };
 
@@ -437,7 +437,7 @@ TEST_F(PeakEwmaDeadlineTest, HopelessDropOffByDefault) {
   setHost(0, 100, 0);
   setHost(1, 300, 0);
   for (size_t i = 0; i < 2; ++i) {
-    hosts_[i]->typedLbPolicyData<PendingRequests>()->hostRtprop().sample(400 * kMs, mono_ns_);
+    hosts_[i]->typedLbPolicyData<PendingRequests>()->hostRtprop().sample(400 * kMs, mono_ns_, false);
   }
   auto r = request(399 * kMs);
   EXPECT_EQ(lb_->chooseHost(&r->context).host, hosts_[0]); // switch off: sent as before
@@ -472,14 +472,14 @@ TEST(QueueRtpropKeepTest, ParseWorkerCount) {
 // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
 TEST(QueueRoundTest, PeakHeldForTheWindowAndFrozenWithoutRounds) {
   QueueRound q;
-  q.onAnswer(q.onSend(), absl::nullopt); // no WorkerCount yet: no sample
+  q.onAnswer(q.onSend().prior_delivered, absl::nullopt); // no WorkerCount yet: no sample
   EXPECT_EQ(q.qMax(), 0.0);
   EXPECT_FALSE(q.workerCount().has_value());
-  q.onAnswer(q.onSend(), 40u);
+  q.onAnswer(q.onSend().prior_delivered, 40u);
   EXPECT_EQ(q.round(), 2u);
   std::vector<uint64_t> tags;
   for (int i = 0; i < 401; ++i) {
-    tags.push_back(q.onSend());
+    tags.push_back(q.onSend().prior_delivered);
   }
   EXPECT_EQ(q.inflight(), 401u);
   EXPECT_DOUBLE_EQ(q.qMax(), 9.025); // (401 - 40) / 40
@@ -490,11 +490,11 @@ TEST(QueueRoundTest, PeakHeldForTheWindowAndFrozenWithoutRounds) {
   EXPECT_EQ(q.inflight(), 0u);
   EXPECT_DOUBLE_EQ(q.qMax(), 9.025); // no new round without new sends: held (lockout)
   for (int j = 1; j <= 9; ++j) {
-    q.onAnswer(q.onSend(), 40u); // one round per send and answer
+    q.onAnswer(q.onSend().prior_delivered, 40u); // one round per send and answer
   }
   EXPECT_EQ(q.round(), 12u);
   EXPECT_DOUBLE_EQ(q.qMax(), 9.025); // peak at round 2: 12 - 2 = 10, not > 10
-  q.onAnswer(q.onSend(), 40u);
+  q.onAnswer(q.onSend().prior_delivered, 40u);
   EXPECT_EQ(q.qMax(), 0.0); // round 13: expired
   q.onSend();
   q.onEnd(); // ended without an answer: leaves n, no round
@@ -512,8 +512,8 @@ protected:
   // Host i: RTprop rtt_ms, WorkerCount 40, and n attempts in progress (sent, not answered).
   void load(size_t i, int64_t rtt_ms, int n) {
     auto pending = hosts_[i]->typedLbPolicyData<PendingRequests>();
-    pending->hostRtprop().sample(rtt_ms * kMs, mono_ns_);
-    pending->queueRound().onAnswer(pending->queueRound().onSend(), 40u);
+    pending->hostRtprop().sample(rtt_ms * kMs, mono_ns_, false);
+    pending->queueRound().onAnswer(pending->queueRound().onSend().prior_delivered, 40u);
     for (int j = 0; j < n; ++j) {
       pending->queueRound().onSend();
     }
@@ -542,6 +542,105 @@ TEST_F(PeakEwmaDeadlineQueueRtpropTest, ProvisionalRttIsNotApplied) {
   load(1, 400, 0);
   auto r = request(4000 * kMs);
   EXPECT_EQ(lb_->chooseHost(&r->context).host, hosts_[0]);
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#cleanrtprop
+TEST(CleanRtpropTest, WorkedExample) {
+  constexpr int64_t kMsNs = 1'000'000;
+  HostRtprop r;
+  EXPECT_FALSE(r.cleanValue(0).has_value());
+  r.sample(400 * kMsNs, 400 * kMsNs, true);
+  EXPECT_EQ(*r.cleanValue(400 * kMsNs), 400 * kMsNs); // first sample
+  r.sample(3500 * kMsNs, 1000 * kMsNs, false);
+  EXPECT_EQ(*r.cleanValue(1000 * kMsNs), 400 * kMsNs); // not a CleanSample: HostRtprop only
+  r.sample(390 * kMsNs, 2000 * kMsNs, true);
+  EXPECT_EQ(*r.cleanValue(2000 * kMsNs), 390 * kMsNs); // lower, stamped 2 s
+  EXPECT_EQ(*r.cleanValue(12000 * kMsNs), 390 * kMsNs); // 12 > 2 + 10 is false
+  EXPECT_FALSE(r.cleanValue(12100 * kMsNs).has_value()); // stale: unmeasured
+  r.sample(450 * kMsNs, 12500 * kMsNs, true);
+  EXPECT_EQ(*r.cleanValue(12500 * kMsNs), 450 * kMsNs); // expired: replaced although higher
+  EXPECT_EQ(*r.value(), 450 * kMsNs);                   // the HostRtprop expired too (12.5 > 2 + 10)
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#queueprobe
+TEST(QueueProbeKeepTest, WorkedExample) {
+  constexpr int64_t kT = 4'000'000'000;
+  EXPECT_TRUE(queueProbeKeep(1.0, 9.0, 400'000'000, 10, 9, kT));    // a free worker
+  EXPECT_TRUE(queueProbeKeep(1.0, 9.0, 3'500'000'000, 10, 9, kT));  // a free worker: estimates not read
+  EXPECT_TRUE(queueProbeKeep(1.0, 9.0, 400'000'000, 10, 10, kT));   // 10 x 400 ms = 4 s fits
+  EXPECT_FALSE(queueProbeKeep(1.0, 9.0, 500'000'000, 10, 10, kT));  // 10 x 500 ms = 5 s
+  EXPECT_TRUE(queueProbeKeep(1.0, 9.0, absl::nullopt, 10, 10, kT)); // no CleanSample in the window
+  EXPECT_FALSE(queueProbeKeep(1.0, 0.0, absl::nullopt, 10, 0, 0));  // already late
+  EXPECT_TRUE(queueProbeKeep(1.0, 9.0, 500'000'000, absl::nullopt, 50, kT)); // WorkerCount unknown
+  EXPECT_TRUE(queueProbeKeep(1.0, 9.0, 500'000'000, 10, 50, absl::nullopt)); // no deadline
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
+TEST(QueueRoundTest, CleanSampleWhenAWorkerIsFree) {
+  QueueRound q;
+  EXPECT_TRUE(q.onSend().clean); // WorkerCount unknown: clean
+  q.onAnswer(0, 2u);             // k = 2, n = 0
+  EXPECT_TRUE(q.onSend().clean);  // n = 1 <= 2
+  EXPECT_TRUE(q.onSend().clean);  // n = 2 <= 2
+  EXPECT_FALSE(q.onSend().clean); // n = 3: waits in the queue
+}
+
+// queue_rtprop_probe on the PeakEwmaDeadline, WorkerCount 10.
+class PeakEwmaDeadlineQueueProbeTest : public PeakEwmaDeadlineTest {
+protected:
+  void SetUp() override {
+    config_.set_queue_rtprop(true);
+    config_.set_queue_probe(true);
+    config_.set_hopeless_drop(true);
+    PeakEwmaDeadlineTest::SetUp();
+  }
+  PendingRequests& pending(size_t i) { return *hosts_[i]->typedLbPolicyData<PendingRequests>(); }
+  // Host i: one clean answer of rtt_ms, then n attempts in progress.
+  void load(size_t i, int64_t rtt_ms, int n) {
+    pending(i).hostRtprop().sample(rtt_ms * kMs, mono_ns_, true);
+    pending(i).queueRound().onAnswer(pending(i).queueRound().onSend().prior_delivered, 10u);
+    for (int j = 0; j < n; ++j) {
+      pending(i).queueRound().onSend();
+    }
+  }
+};
+
+// Design: abstraction/ingress/load_balancer/design.md#queueprobe
+TEST_F(PeakEwmaDeadlineQueueProbeTest, FreeWorkerKeepsARefusedHost) {
+  setHost(0, 300, 0);
+  setHost(1, 100, 0); // lower cost
+  load(0, 400, 101); // q_max (101 - 10) / 10 = 9.1: 10.1 x 400 ms > 4 s
+  load(1, 400, 101); // the same, and n stays 101: refused
+  for (int j = 0; j < 92; ++j) {
+    pending(0).queueRound().onEnd(); // host 0's attempts end: n = 9 < 10
+  }
+  EXPECT_DOUBLE_EQ(pending(0).queueRound().qMax(), 9.1);
+  auto probe = request(4000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&probe->context).host, hosts_[0]); // QueueProbe, despite the higher cost
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#cleanrtprop
+TEST_F(PeakEwmaDeadlineQueueProbeTest, StaleCleanRtpropIsUnmeasured) {
+  setHost(0, 100, 0);
+  setHost(1, 300, 0);
+  load(0, 400, 101);
+  load(1, 400, 101);
+  pending(0).hostRtprop().sample(100 * kMs, mono_ns_, false); // not clean: ignored here
+  advance(10001);                                              // both CleanRtprops stale
+  auto r = request(300 * kMs); // HopelessDrop: none is not hopeless; both unmeasured: kept
+  EXPECT_EQ(lb_->chooseHost(&r->context).host, hosts_[0]);
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
+TEST_F(PeakEwmaDeadlineQueueProbeTest, HopelessDropUsesTheCleanRtprop) {
+  setHost(0, 100, 0);
+  setHost(1, 300, 0);
+  load(0, 400, 0);
+  load(1, 450, 0);
+  pending(0).hostRtprop().sample(100 * kMs, mono_ns_, false); // HostRtprop 100 ms, CleanRtprop 400 ms
+  auto doomed = request(399 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&doomed->context).host, nullptr); // 399 < min(400, 450)
+  EXPECT_EQ(lb_->queueLength(), 0u);
 }
 
 // TokenBucketFilter: slo 4 s, the other parameters at their defaults (init_r 50/s, max_tokens 10).

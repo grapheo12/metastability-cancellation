@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.30.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
 #include "contrib/peak_ewma/bbr/source/filter.h"
 
 #include <chrono>
@@ -36,7 +36,9 @@ Http::FilterHeadersStatus BbrAttemptFilter::decodeHeaders(Http::RequestHeaderMap
   sent_mono_ns_ = monoNowNs();
   sent_ = true;
   // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
-  queue_prior_delivered_ = pending->queueRound().onSend(); // queue_on_send
+  const auto queue_tag = pending->queueRound().onSend(); // queue_on_send
+  queue_prior_delivered_ = queue_tag.prior_delivered;
+  queue_clean_ = queue_tag.clean;
   bbr_ = pending->bbr().initialized();
   if (bbr_) {
     tag_ = pending->bbr().onSend(sent_mono_ns_, [this]() { return random_.random(); });
@@ -61,7 +63,7 @@ Http::FilterHeadersStatus BbrAttemptFilter::encodeHeaders(Http::ResponseHeaderMa
   }
   const int64_t now = monoNowNs();
   // Design: abstraction/ingress/load_balancer/design.md#hostrtprop
-  pending->hostRtprop().sample(now - sent_mono_ns_, now); // attempt_answered
+  pending->hostRtprop().sample(now - sent_mono_ns_, now, queue_clean_); // attempt_answered
   // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
   const auto worker_threads = headers.get(Http::LowerCaseString("x-worker-threads"));
   pending->queueRound().onAnswer( // queue_on_answer, with the answer's WorkerCount

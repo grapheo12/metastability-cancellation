@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.30.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.31.0)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -44,12 +44,21 @@ absl::optional<int64_t> PendingRequests::oldest() const {
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#hostrtprop
-void HostRtprop::sample(int64_t latency_ns, int64_t now_ns) {
+void HostRtprop::sample(int64_t latency_ns, int64_t now_ns, bool clean) {
   absl::MutexLock lock(&mu_);
   const bool expired = min_rtt_ns_.has_value() && now_ns > stamp_ns_ + kWindowNs;
   if (!min_rtt_ns_.has_value() || latency_ns < *min_rtt_ns_ || expired) {
     min_rtt_ns_ = latency_ns;
     stamp_ns_ = now_ns;
+  }
+  if (!clean) {
+    return;
+  }
+  // Design: abstraction/ingress/load_balancer/design.md#cleanrtprop
+  const bool clean_expired = clean_min_rtt_ns_.has_value() && now_ns > clean_stamp_ns_ + kWindowNs;
+  if (!clean_min_rtt_ns_.has_value() || latency_ns < *clean_min_rtt_ns_ || clean_expired) {
+    clean_min_rtt_ns_ = latency_ns;
+    clean_stamp_ns_ = now_ns;
   }
 }
 
@@ -58,12 +67,22 @@ absl::optional<int64_t> HostRtprop::value() const {
   return min_rtt_ns_;
 }
 
+// Design: abstraction/ingress/load_balancer/design.md#cleanrtprop
+absl::optional<int64_t> HostRtprop::cleanValue(int64_t now_ns) const {
+  absl::MutexLock lock(&mu_);
+  if (!clean_min_rtt_ns_.has_value() || now_ns > clean_stamp_ns_ + kWindowNs) {
+    return absl::nullopt; // stale: unmeasured
+  }
+  return clean_min_rtt_ns_;
+}
+
 // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
-uint64_t QueueRound::onSend() {
+QueueSendTag QueueRound::onSend() {
   absl::MutexLock lock(&mu_);
   ++inflight_;
   sampleLocked();
-  return delivered_; // prior_delivered
+  // prior_delivered, and CleanSample: counted in n, a worker was free for it
+  return QueueSendTag{delivered_, !k_.has_value() || inflight_ <= *k_};
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
@@ -129,6 +148,28 @@ bool queueRtpropKeep(double margin, double q_max, absl::optional<int64_t> rtprop
     return true; // unmeasured: eligible
   }
   return !(margin * (q_max + 1.0) * static_cast<double>(*rtprop_ns) > static_cast<double>(*remaining_ns));
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#queueprobe
+bool queueProbeKeep(double margin, double q_max, absl::optional<int64_t> clean_rtprop_ns,
+                    absl::optional<uint32_t> worker_count, uint64_t inflight,
+                    absl::optional<int64_t> remaining_ns) {
+  if (!remaining_ns.has_value()) {
+    return true; // no RequestDeadline: never filtered
+  }
+  if (*remaining_ns <= 0) {
+    return false; // already late
+  }
+  if (!worker_count.has_value()) {
+    return true; // unmeasured: eligible
+  }
+  if (inflight < *worker_count) {
+    return true; // QueueProbe: a worker is free for this attempt
+  }
+  if (!clean_rtprop_ns.has_value()) {
+    return true; // no CleanSample in the window: unmeasured, eligible
+  }
+  return !(margin * (q_max + 1.0) * static_cast<double>(*clean_rtprop_ns) > static_cast<double>(*remaining_ns));
 }
 
 absl::optional<uint32_t> parseWorkerCount(absl::string_view value) {
@@ -236,7 +277,8 @@ PeakEwmaDeadlineLoadBalancer::PeakEwmaDeadlineLoadBalancer(
                         ? static_cast<double>(DurationUtil::durationToMilliseconds(config.probe_tau()))
                         : 0.0),
       token_params_(tokenParamsOf(config)), bbr_init_cwnd_(bbrInitCwndOf(config)),
-      hopeless_drop_(config.hopeless_drop()), queue_rtprop_(config.queue_rtprop()) {
+      hopeless_drop_(config.hopeless_drop()), queue_rtprop_(config.queue_rtprop()),
+      queue_probe_(config.queue_rtprop() && config.queue_probe()) {
   for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
     addPendingDataToHosts(host_set->hosts(), token_params_, bbr_init_cwnd_, monoNowNs());
   }
@@ -395,7 +437,14 @@ PeakEwmaDeadlineLoadBalancer::decide(absl::optional<int64_t> remaining_ns, const
     } else if (queue_rtprop_) {
       // Design: abstraction/ingress/load_balancer/design.md#queuertpropfilter
       auto pending = hosts[i]->typedLbPolicyData<PendingRequests>(); // (q_max + 1) x HostRtprop fits in the time left
-      if (pending.has_value()) {
+      if (pending.has_value() && queue_probe_) {
+        // Design: abstraction/ingress/load_balancer/design.md#queueprobe
+        const double q_max = pending->queueRound().qMax();
+        const absl::optional<int64_t> rtprop = pending->hostRtprop().cleanValue(now_mono); // CleanRtprop
+        keep[i] = queueProbeKeep(filter_margin_, q_max, rtprop, pending->queueRound().workerCount(),
+                                 pending->queueRound().inflight(), remaining_ns);
+        provisional[i] = rtprop.has_value() ? (q_max + 1.0) * static_cast<double>(*rtprop) / 1e6 : 0.0; // traced
+      } else if (pending.has_value()) {
         const double q_max = pending->queueRound().qMax();
         const absl::optional<int64_t> rtprop = pending->hostRtprop().value();
         keep[i] = queueRtpropKeep(filter_margin_, q_max, rtprop, pending->queueRound().workerCount(), remaining_ns);
@@ -581,6 +630,7 @@ bool PeakEwmaDeadlineLoadBalancer::hopeless(int64_t remaining_ns) const {
     const absl::optional<int64_t> rtt =
         !pending.has_value()          ? absl::nullopt
         : bbr_init_cwnd_.has_value() ? pending->bbr().minRttNs() // BBR's RTprop
+        : queue_probe_               ? pending->hostRtprop().cleanValue(monoNowNs()) // CleanRtprop
                                       : pending->hostRtprop().value(); // HostRtprop
     if (!rtt.has_value()) {
       return false; // an unmeasured backend might be fast
