@@ -492,9 +492,10 @@ class CapacityBoundTest(unittest.TestCase):
             pdir = self.point(out, {"workload": "sleep_constant", "n_worker_threads": 40, "response_rate": 2.5},
                               {"global_rate": 120, "rate_schedule": "0:200,30:120"})
             self.assertEqual(plotter.capacity_bound(pdir, 60.0), [(0.0, 1.0), (30.0, 1.0)])
-        with tempfile.TemporaryDirectory() as out:  # WorkerFreeze of instance 0 at 60 s
+        with tempfile.TemporaryDirectory() as out:  # WorkerFreeze of instance 0 at 60 s; null ScenarioAssignments
             pdir = self.point(out, {"workload": "sleep_constant", "n_worker_threads": 40, "response_rate": 2.5},
-                              {"global_rate": 120}, freeze={"instance": 0, "freeze_after_ms": 60000})
+                              {"global_rate": 120}, freeze={"instance": 0, "freeze_after_ms": 60000},
+                              scenarios=[None, None])
             self.assertEqual([(x, round(v, 4)) for x, v in plotter.capacity_bound(pdir, 120.0)],
                              [(0.0, 1.0), (60.0, 0.8333)])
         with tempfile.TemporaryDirectory() as out:  # CPU-bound workload, or nothing to compute from: none

@@ -653,6 +653,8 @@ def capacity_bound(pdir, t_end_s):
     start = origin(pdir, "loadgen.summary.json")
     scen = {}
     for sc in params.get("scenarios") or []:
+        if not isinstance(sc, dict):
+            continue  # an instance without a ServiceScenario (null)
         try:
             j = json.loads(sc.get("service_scenario") or "")
             scen[int(j["stream"])] = j
