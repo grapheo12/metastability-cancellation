@@ -39,3 +39,4 @@
 | 0.33.0 | 2026-11-28T00:00:00Z | PROGRAM_PARAMS: load generator `rate_schedule` (RateSchedule) |
 | 0.33.1 | 2026-11-28T02:57:45Z | Specify ten two-server availability benchmark recipes under ScenarioAssignment |
 | 0.34.0 | 2026-11-30T00:00:00Z | PROGRAM_PARAMS: Ingress `lb_hopeless_drop` (HopelessDrop) |
+| 0.35.0 | 2026-12-01T00:00:00Z | OracleArgs: with `ingress.lb_filter = "oracle"` the runner appends `lb_oracle_scenarios`, `lb_oracle_seed`, `lb_oracle_workers` (FORBIDDEN in configs); a scenario is required on every instance |

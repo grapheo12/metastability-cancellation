@@ -26,7 +26,8 @@ RUNNER_KEYS = { "server":    ["listen_port", "instances", "gc_trace", "freeze_in
 SWEEPABLE_RUNNER_KEYS = ["ingress.cancel_rate_fraction"]                 # CancelRateFraction
 FORBIDDEN   = { "server": ["listen_addr", "queue_log_path", "service_scenario", "scenario_log_path"],
                 "load_gen": ["target", "output_path"],
-                "ingress": ["listen_addr", "backends", "num_clients", "output_path"] }
+                "ingress": ["listen_addr", "backends", "num_clients", "output_path",
+                            "lb_oracle_scenarios", "lb_oracle_seed", "lb_oracle_workers"] }
 SECTIONS    = [server, load_gen, ingress]
 
 function load_config(path):
@@ -140,6 +141,8 @@ function expand_sweep(config):
         if config.ingress has cancel_rate_fraction:                             # CancelRateFraction
             f = choose.get("ingress.cancel_rate_fraction", config.ingress.cancel_rate_fraction)
             ingress_args.append(("cancel_rate", derived_cancel_rate(value of global_rate in loadgen_args, f)))
+        if value of lb_filter in ingress_args == "oracle":                       # OracleArgs
+            ingress_args += oracle_args(config, server_args)
         freeze = none                                                           # FreezeTarget
         if config.server has freeze_instance:
             freeze = { "instance": config.server.freeze_instance,
@@ -574,6 +577,31 @@ streams 0 and 1 make the Markov state sequences repeatable on their respective S
 For the lockstep recipe, the difference in first admission times shifts the schedules by the same amount in
 wall-clock time. The [AvailabilityPlot](../result_plotter/design.md#availabilityplot) measures SLO completion
 in send-time windows. The hypotheses describe outcomes to check in later experiments.
+
+## OracleArgs
+
+With `ingress.lb_filter = "oracle"` ([OracleFilter](../../ingress/load_balancer/design.md#oraclefilter)) the runner
+tells the Ingress what it gave the servers. The three arguments are derived, so a config may not set them
+(`FORBIDDEN`).
+
+```
+function oracle_args(config, server_args):           # after cancel_rate, in this order
+    A = scenario_assignment(config)                   # ScenarioAssignment: per instance id, stream = id
+    if some A[k] is none: ConfigError "ingress.lb_filter oracle needs a scenario on every server instance"
+    return [("lb_oracle_scenarios", "[" + ",".join(A[k].service_scenario for k in instance ids) + "]"),
+            ("lb_oracle_seed", value of seed in server_args),
+            ("lb_oracle_workers", ",".join(str(value of n_worker_threads in server_args)) repeated per instance)]
+```
+
+- **Order.** Instance ids are in `backends` order ([Backends](#backends)), so entry `k` of each list is backend `k`.
+- **Defaults.** A `seed` or `n_worker_threads` missing from `[server]` is the server's default (`0` and `1`).
+- **Sweeps.** The values are those of the point: a swept `server.seed` or `server.n_worker_threads` is forwarded as
+  swept.
+
+| `[server]` | `lb_oracle_scenarios` | `lb_oracle_seed` | `lb_oracle_workers` |
+|---|---|---|---|
+| two instances, `scenario_by_instance = {"0" = "relapses", "1" = "steady_fast"}`, `seed = 0`, `n_worker_threads = 10` | `[{…relapses…,"stream":0},{…steady_fast…,"stream":1}]` | `0` | `10,10` |
+| as above without `"1"` and no `scenario` | ConfigError | — | — |
 
 ## Argument formatting
 
