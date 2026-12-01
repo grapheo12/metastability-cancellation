@@ -1,5 +1,5 @@
 # Tooling language: Python 3.11+ (shared tool implementation/scripts)
-# Source: abstraction/benchmark_runner/config/design.md (config v0.34.0)
+# Source: abstraction/benchmark_runner/config/design.md (config v0.35.0)
 """Run from the repository root:
 python3 -B -m unittest discover -s implementation/scripts/tests -t implementation/scripts"""
 
@@ -529,6 +529,29 @@ markov = { initial = "fast", step_ms = 1000, p = { fast = { fast = 0.95, down = 
         args = dict(cfg.expand_sweep(self.load(BASE))[0].loadgen_args)
         self.assertNotIn("retry_timeout_ms", args)  # program defaults apply
         self.assertNotIn("max_retries", args)
+
+    # Design: abstraction/benchmark_runner/config/design.md#oracleargs
+    def test_oracle_args(self):
+        two = (BASE.replace('[machines.server]\nhost = "local"\n',
+                            '[[machines.server]]\nhost = "h0"\ndata_addr = "10.0.0.0"\n'
+                            '[[machines.server]]\nhost = "h1"\ndata_addr = "10.0.0.1"\n')
+               .replace("response_rate = 2000", 'response_rate = 2.5\nworkload = "sleep_constant"\nseed = 7\n'
+                        'n_worker_threads = 10')
+               .replace("cancel_rate = 100", 'lb_policy = "peak_ewma"\nlb_filter = "oracle"')
+               + '[scenarios.fast]\nstates = { fast = { service_us = 400000 } }\nschedule = [[0, "fast"]]\n')
+        fast = '{"states":{"fast":{"service_us":400000}},"schedule":[[0,"fast"]],"stream":%d}'
+        p = cfg.expand_sweep(self.load(two.replace('n_worker_threads = 10', 'n_worker_threads = 10\nscenario = "fast"')))[0]
+        args = dict(p.ingress_args)
+        self.assertEqual(args["lb_oracle_scenarios"], "[" + fast % 0 + "," + fast % 1 + "]")
+        self.assertEqual(args["lb_oracle_seed"], 7)
+        self.assertEqual(args["lb_oracle_workers"], "10,10")
+        self.assertEqual([k for k, _ in p.ingress_args][-3:], ["lb_oracle_scenarios", "lb_oracle_seed", "lb_oracle_workers"])
+        with self.assertRaises(cfg.ConfigError) as cm:
+            cfg.expand_sweep(self.load(two.replace('n_worker_threads = 10',
+                                                   'n_worker_threads = 10\nscenario_by_instance = { "0" = "fast" }')))
+        self.assertIn("ingress.lb_filter oracle needs a scenario on every server instance", str(cm.exception))
+        self.assertConfigError(two.replace('lb_filter = "oracle"', 'lb_filter = "oracle"\nlb_oracle_seed = 1'),
+                               "lb_oracle_seed")
 
 
 if __name__ == "__main__":

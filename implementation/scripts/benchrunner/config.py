@@ -1,5 +1,5 @@
 # Tooling language: Python 3.11+ (shared tool implementation/scripts)
-# Source: abstraction/benchmark_runner/config/design.md (config v0.34.0)
+# Source: abstraction/benchmark_runner/config/design.md (config v0.35.0)
 """BenchConfig loading and validation, SweepExpansion, argument formatting."""
 
 import datetime
@@ -47,7 +47,8 @@ MAX_SERVER_MACHINES = 16  # ServerMachines
 FORBIDDEN = {
     "server": ["listen_addr", "queue_log_path", "service_scenario", "scenario_log_path"],
     "load_gen": ["target", "output_path"],
-    "ingress": ["listen_addr", "backends", "num_clients", "output_path"],
+    "ingress": ["listen_addr", "backends", "num_clients", "output_path",
+                "lb_oracle_scenarios", "lb_oracle_seed", "lb_oracle_workers"],
 }
 SECTIONS = ("server", "load_gen", "ingress")
 TOP_LEVEL = {"repo", "machines", "server", "load_gen", "ingress", "run", "scenarios"}
@@ -492,6 +493,18 @@ def scenario_assignment(config):
     return out
 
 
+# Design: abstraction/benchmark_runner/config/design.md#oracleargs
+def oracle_args(config, server_args):
+    """OracleArgs: what the servers were given, for lb_filter = oracle (ConfigError without a scenario everywhere)."""
+    assignment = scenario_assignment(config)
+    if any(a is None for a in assignment):
+        raise ConfigError("ingress.lb_filter oracle needs a scenario on every server instance")
+    sa = dict(server_args)
+    return [("lb_oracle_scenarios", "[" + ",".join(a["service_scenario"] for a in assignment) + "]"),
+            ("lb_oracle_seed", sa.get("seed", 0)),
+            ("lb_oracle_workers", ",".join([str(sa.get("n_worker_threads", 1))] * len(assignment)))]
+
+
 def derived_cancel_rate(global_rate, fraction):
     return float(global_rate) * float(fraction)  # IEEE 754 double, round to nearest even
 
@@ -566,6 +579,9 @@ def expand_sweep(config):
         if config.cancel_rate_fraction is not None:
             f = choose.get("ingress.cancel_rate_fraction", config.cancel_rate_fraction)
             ingress_args.append(("cancel_rate", derived_cancel_rate(dict(loadgen_args)["global_rate"], f)))
+        # Design: abstraction/benchmark_runner/config/design.md#oracleargs
+        if dict(ingress_args).get("lb_filter") == "oracle":
+            ingress_args += oracle_args(config, server_args)
         # Design: abstraction/benchmark_runner/config/design.md#freezetarget
         freeze = None
         if config.freeze_instance is not None:
