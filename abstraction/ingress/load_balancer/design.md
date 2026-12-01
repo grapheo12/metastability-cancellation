@@ -423,6 +423,7 @@ it would among `L`. Everything but the per-backend test is shared by the strateg
 | `bbr` (OptionalValue; needs `lb_policy = peak_ewma`) | its BbrState has room in the Cwnd and its PacingRate allows a send now | not a deadline test: BBR congestion control per backend, in requests; the PeakEwmaDeadline's choice and wait queues ([BbrFilter](#bbrfilter), [BbrAdmit](#bbradmit)) |
 | `queue_rtprop` (OptionalValue; needs `lb_policy = peak_ewma`) | `γ × (q_max + 1) ×` HostRtprop `<= T` | BBR's estimates without its control: the largest QueueWaves over 10 rounds and the 10 s minimum RTT; the PeakEwmaDeadline's choice and wait queues ([QueueRtpropFilter](#queuertpropfilter)) |
 | `queue_rtprop_probe` (OptionalValue; needs `lb_policy = peak_ewma`) | a free worker, or `γ × (q_max + 1) ×` CleanRtprop `<= T` | the QueueRtpropFilter with QueueProbe and CleanRtprop ([QueueProbe](#queueprobe), [CleanRtprop](#cleanrtprop)) |
+| `oracle` (OptionalValue; needs `lb_policy = peak_ewma`) | not a deadline test: a free worker, a pacing slot, and the least OracleEstimate | every server's ServiceScenario known in advance; one global queue ([OracleFilter](#oraclefilter)) |
 
 `n`, `k`, `e` and `T` are as defined in the [Model](#model): `outstanding`, `max(WorkerCount, 1)`, EwmaExecTime and
 `remaining_ns`.
@@ -1754,6 +1755,126 @@ Worked example (`HOST_RTPROP_WINDOW_NS = 10 s`):
 | 12 s | read | 390 ms | `12 > 2 + 10` is false |
 | 12.1 s | read | none | `12.1 > 12`: stale |
 | 12.5 s | CleanSample 450 ms | 450 ms, stamped 12.5 s | expired: replaced although higher |
+
+## OracleFilter
+
+`lb_filter = oracle` (OptionalValue; needs `lb_policy = peak_ewma`) is the **OracleFilter**: a load balancer that is
+told every server's [ServiceScenario](../../server/service_scenario/design.md#servicescenario), the servers' `seed`
+and each server's worker count `k`. It knows each server's service time at every instant from those inputs, through a
+[ScenarioMirror](#scenariomirror). It is a validation reference (an upper bound on what estimation can achieve), not a
+deployable policy: real servers do not publish their future.
+
+- **One queue.** Every request, first attempt or LbRetry, waits in one FIFO **OracleQueue** and is sent only from it.
+  The Ingress runs a single worker under this filter (`ORACLE_WORKERS = 1`), so there is one balancer and one queue.
+- **Gate.** A server with `inflight >= k` is never sent anything. `inflight` counts this Ingress's attempts in
+  progress at the server, from the pick to the answer or the end of the attempt.
+- **Pacing.** A server is eligible only if nothing was sent to it in the last `service_ns / k`, its current service
+  time divided by its workers: `1 / (k × current_service_rate)`.
+- **Choice.** The head of the OracleQueue goes to the eligible server with the least **OracleEstimate**. If no server
+  is eligible, the head and everything behind it wait.
+
+```
+ORACLE_WORKERS = 1                    # Ingress workers under lb_filter = oracle
+orc[s] = { mirror: ScenarioMirror, k: u32, inflight: u32 = 0, last_send_ns: u64 or none = none }   # per backend
+
+function service_ns(state):           # u64 ns, or +infinity for a stall
+    return +infinity if state.stall else state.service_us * 1000
+
+function oracle_estimate(s, now):     # seconds, binary64; +infinity if the server is stalled
+    o = orc[s]
+    d = service_ns(mirror_state(o.mirror, now))              # 1 / current_service_rate
+    if d is +infinity: return +infinity
+    if o.inflight < o.k: return float(d) / 1e9
+    d2 = service_ns(mirror_state(o.mirror, now + d))         # 1 / next_service_rate: the rate after d has passed
+    if d2 is +infinity: return +infinity
+    return float(d) / 1e9 + float(d2) / 1e9
+
+function oracle_eligible(s, now):
+    o = orc[s]
+    d = service_ns(mirror_state(o.mirror, now))
+    if d is +infinity: return false                          # stalled: rate 0, no pacing slot ever opens
+    if o.inflight >= o.k: return false                       # gate
+    gap_ns = d div o.k                                       # u64 floor: 1 / (k × current_service_rate)
+    return o.last_send_ns is none or now - o.last_send_ns >= gap_ns
+
+procedure oracle_try(lb, now):        # at each admission and each scan tick
+    loop:
+        remove every gone entry (its client request has ended) from the OracleQueue
+        while the oldest entry is a first attempt whose RequestDeadline has passed:
+            answer it 503 (filter_dropped) and remove it
+        head = the oldest entry that is not an LbRetry whose RequestDeadline has passed   # FIFO
+        if head is none: return
+        C = the LiveSet without the backends head's request already tried (RetryElsewhere),
+            or the whole LiveSet if that leaves none
+        E = [s for s in C if oracle_eligible(s, now)]
+        if E is empty: return                                # head-of-line: everything waits
+        best = the s in E with the least oracle_estimate(s, now); ties: the lowest backend index
+        o = orc[best]
+        if o.mirror is not armed: mirror_arm(o.mirror, now)  # this send is the server's first /ping
+        o.inflight = o.inflight + 1; o.last_send_ns = now
+        remove head; pick best for it (PendingStart, LastSentTime as in pending_add)
+
+procedure oracle_on_end(s):           # the attempt at s answered (response headers) or ended without an answer
+    orc[s].inflight = orc[s].inflight - 1                    # never below 0
+```
+
+- **Head-of-line.** Only the head is sent. A retry whose RequestDeadline has passed is skipped, not removed: an LbRetry
+  is never failed while its request's first attempt runs, and it leaves the queue when its request ends.
+- **Requests without a RequestDeadline** wait in the same queue and are never dropped.
+- **When it runs.** `admit_peak` and `retry_peak` append the request and call `oracle_try`; `scan_peak` calls it every
+  `FILTER_QUEUE_TICK_MS`. A pacing gap is honoured to the tick.
+- **Inflight accounting.** `inflight` rises at the pick, not at the send, so two picks in one `oracle_try` see each
+  other. It falls in `oracle_on_end`, called by the Frontend for every attempt that was picked under this filter, once:
+  at its answer, at its end without one, or at the end of its request if it never reached the backend.
+- **What the server still does on its own.** A cancelled attempt (HedgeCancel) may keep a worker busy until the
+  server's next cancellation check, after `oracle_on_end`; the OracleFilter does not model it.
+- **Not used.** FilterMargin, FilterProbe, HopelessDrop and the PeakEwmaCost play no part; `lb_hopeless_drop = true`
+  is rejected with it.
+
+Worked example, one server, `k = 10`, ScenarioSchedule `[[0, fast (400 ms)], [60 s, down], [80 s, crawl (1.6 s)]]`,
+armed at `t = 0`:
+
+| `t` | `inflight` | `last_send` | Eligible | OracleEstimate | Check |
+|---|---|---|---|---|---|
+| 1 s | 3 | 0.95 s | yes | 0.4 s | gap `400 ms div 10 = 40 ms`; `1 − 0.95 = 50 ms >= 40 ms` |
+| 1 s | 3 | 0.97 s | no | 0.4 s | `30 ms < 40 ms`: paced |
+| 1 s | 10 | 0.5 s | no | 0.8 s | gate; estimate `0.4 + 0.4` (else branch, never used for a pick) |
+| 59.8 s | 10 | 59 s | no | +∞ | gate; at `59.8 + 0.4 = 60.2 s` the server is down |
+| 70 s | 0 | 59.9 s | no | +∞ | down: stalled |
+| 81 s | 0 | 59.9 s | yes | 1.6 s | crawl: gap `1.6 s div 10 = 160 ms` |
+
+Two servers both eligible at `t = 1 s`, A fast (0.4 s), B crawl (1.6 s): the head goes to A. Both fast: to the lower
+index.
+
+## ScenarioMirror
+
+The **ScenarioMirror** of backend `s` is a copy, inside the Ingress, of that server's ServiceScenario: the same
+`states`, ScenarioSchedule or MarkovSchedule and `stream`, built from `lb_oracle_scenarios[s]` with the servers'
+`seed` (`lb_oracle_seed`). It answers `mirror_state(m, now)` with the rules of the server's own
+[state_at](../../server/service_scenario/design.md#scenarioschedule) and
+[markov_state](../../server/service_scenario/design.md#markovschedule) on its own ScenarioClock.
+
+```
+mirror[s] = { scenario: as built by service_scenario's validation, armed_at_ns: u64 or none = none }
+
+procedure mirror_arm(m, now):          # at the Ingress's first pick for s
+    m.armed_at_ns = now
+
+function mirror_state(m, now):
+    t = 0 if m.armed_at_ns is none or now < m.armed_at_ns else now - m.armed_at_ns
+    return state_at(m.scenario, t)     # ScenarioSchedule, or markov_state for a MarkovSchedule
+```
+
+- **Clock.** The server arms its ScenarioClock at its first `/ping`, which is the Ingress's first send to it. The
+  mirror arms at that pick, so it runs ahead of the server by the time from the pick to the server's queue push (one
+  network hop, well under a millisecond on one subnet); the OracleFilter ignores the difference.
+- **Markov draws.** The mirror makes the same draws as the server: `rng_new(derive_seed(seed, STREAM_SERVER_SCENARIO,
+  stream))` and one `next_unit` per step, targets walked in bytewise name order
+  ([MarkovSchedule](../../server/service_scenario/design.md#markovschedule)). Its worked example therefore holds for
+  the mirror: with `seed = 42`, `stream = 0`, `step_ms = 1000`, the mirror is `fast` at 1.5 s, `down` at 2.5 s and
+  `fast` at 3.2 s.
+- **Unarmed.** Before the first pick the mirror is in the scenario's first state, as the server before its first
+  `/ping`.
 
 ## PickLog
 

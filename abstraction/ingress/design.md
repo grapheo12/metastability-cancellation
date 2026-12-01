@@ -57,11 +57,11 @@ function validate(params):
     1 <= num_clients <= MAX_CLIENTS                         else error
     lb_policy in {round_robin, least_outstanding, power_of_two, ewma, peak_ewma}  else error
     lb_filter in {none, deadline_mean, deadline_mean_per_worker, deadline_mean_queue_plus_share, deadline_mmk,
-                  deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, token_bucket, bbr}   else error   # default none
-    if lb_filter in {deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, token_bucket, bbr}: lb_policy == peak_ewma
+                  deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, token_bucket, bbr, oracle}   else error   # default none
+    if lb_filter in {deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, token_bucket, bbr, oracle}: lb_policy == peak_ewma
                                                             else error "lb_filter <lb_filter> needs lb_policy peak_ewma"
-    if lb_policy == peak_ewma: lb_filter in {none, deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, token_bucket, bbr}
-                                                            else error "lb_policy peak_ewma needs lb_filter none, deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, token_bucket or bbr"
+    if lb_policy == peak_ewma: lb_filter in {none, deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, token_bucket, bbr, oracle}
+                                                            else error "lb_policy peak_ewma needs lb_filter none, deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, token_bucket, bbr or oracle"
     every OptionalValue given is realized here              else error "<parameter> <value> is not supported by this implementation"
     0 <= ewma_beta <= 1 and finite                          else error "ewma_beta must be a number in [0, 1]"
     cancel_rate >= 0 and finite                             else error
@@ -88,6 +88,17 @@ function validate(params):
     lb_hopeless_drop is exactly "true" or "false"            else error "lb_hopeless_drop must be true or false"           # default false
     if lb_hopeless_drop: lb_filter in {deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe, bbr}
                                                              else error "lb_hopeless_drop true needs lb_filter deadline_provisional_rtt, queue_rtprop, queue_rtprop_probe or bbr"
+    if lb_filter == oracle:                                  # OracleFilter (load_balancer/design.md#oraclefilter)
+        lb_oracle_scenarios, lb_oracle_seed and lb_oracle_workers are given
+                                                             else error "lb_filter oracle needs <parameter>"
+        lb_oracle_scenarios is a JSON array of len(backends) objects, each a valid service_scenario
+          (../server/service_scenario/design.md#servicescenario) with a stream
+                                                             else error "lb_oracle_scenarios <i>: <its error>"   # or "lb_oracle_scenarios must have one scenario per backend"
+        lb_oracle_seed parses as u64                         else error "lb_oracle_seed must be a u64"
+        lb_oracle_workers is len(backends) integers in 1 ..= 2^32-1, comma-separated
+                                                             else error "lb_oracle_workers must have one integer >= 1 per backend"
+    else: none of lb_oracle_scenarios, lb_oracle_seed, lb_oracle_workers is given
+                                                             else error "<parameter> needs lb_filter oracle"
     lb_retry_late_factor >= 0 and finite                     else error             # default 10
     return IngressConfig(..., duration_ns = round(duration_s * 1e9) if cancel_rate > 0,
                          initial_stall_ns = initial_stall_ms * 1_000_000)

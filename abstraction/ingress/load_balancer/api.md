@@ -7,7 +7,7 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | Parameter | Type / unit / constraint | Default | Meaning |
 |---|---|---|---|
 | `lb_policy` | `round_robin` \| `least_outstanding` \| `power_of_two` \| `ewma` \| `peak_ewma` (OptionalValue) | `least_outstanding` | The LbPolicy; `peak_ewma` uses PeakEwmaRtt and PeakEwmaCost ([design.md#peakewmartt](design.md#peakewmartt)) |
-| `lb_filter` | `none` \| `deadline_mean` \| `deadline_mean_per_worker` \| `deadline_mean_queue_plus_share` \| `deadline_mmk` \| `deadline_provisional_rtt` \| `queue_rtprop` \| `queue_rtprop_probe` \| `token_bucket` \| `bbr` (OptionalValue) | `none` | The DeadlineFilter's DeadlineStrategy, or off ([design.md#deadlinefilter](design.md#deadlinefilter)); `deadline_provisional_rtt` needs `lb_policy = peak_ewma` and is the PeakEwmaDeadline ([design.md#peakewmadeadline](design.md#peakewmadeadline)); `token_bucket` (OptionalValue, needs `lb_policy = peak_ewma`) is the TokenBucketFilter: a per-backend token bucket whose refill rate adapts by AIMD ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)); `bbr` (OptionalValue, needs `lb_policy = peak_ewma`) is the BbrFilter: Linux BBR v1 per backend, in requests, with a Cwnd and a PacingRate ([design.md#bbrfilter](design.md#bbrfilter)); `queue_rtprop` (OptionalValue, needs `lb_policy = peak_ewma`) is the QueueRtpropFilter: the PeakEwmaDeadline keeping backends where `γ × (q_max + 1) ×` HostRtprop fits in the time left, `q_max` the largest QueueWaves over 10 rounds ([design.md#queuertpropfilter](design.md#queuertpropfilter)); `queue_rtprop_probe` (OptionalValue, needs `lb_policy = peak_ewma`) is the QueueRtpropFilter with QueueProbe and CleanRtprop: a backend with a free worker is always kept, and its RTprop comes only from attempts that found a free worker ([design.md#queueprobe](design.md#queueprobe)) |
+| `lb_filter` | `none` \| `deadline_mean` \| `deadline_mean_per_worker` \| `deadline_mean_queue_plus_share` \| `deadline_mmk` \| `deadline_provisional_rtt` \| `queue_rtprop` \| `queue_rtprop_probe` \| `token_bucket` \| `bbr` \| `oracle` (OptionalValue) | `none` | The DeadlineFilter's DeadlineStrategy, or off ([design.md#deadlinefilter](design.md#deadlinefilter)); `deadline_provisional_rtt` needs `lb_policy = peak_ewma` and is the PeakEwmaDeadline ([design.md#peakewmadeadline](design.md#peakewmadeadline)); `token_bucket` (OptionalValue, needs `lb_policy = peak_ewma`) is the TokenBucketFilter: a per-backend token bucket whose refill rate adapts by AIMD ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)); `bbr` (OptionalValue, needs `lb_policy = peak_ewma`) is the BbrFilter: Linux BBR v1 per backend, in requests, with a Cwnd and a PacingRate ([design.md#bbrfilter](design.md#bbrfilter)); `queue_rtprop` (OptionalValue, needs `lb_policy = peak_ewma`) is the QueueRtpropFilter: the PeakEwmaDeadline keeping backends where `γ × (q_max + 1) ×` HostRtprop fits in the time left, `q_max` the largest QueueWaves over 10 rounds ([design.md#queuertpropfilter](design.md#queuertpropfilter)); `queue_rtprop_probe` (OptionalValue, needs `lb_policy = peak_ewma`) is the QueueRtpropFilter with QueueProbe and CleanRtprop: a backend with a free worker is always kept, and its RTprop comes only from attempts that found a free worker ([design.md#queueprobe](design.md#queueprobe)); `oracle` (OptionalValue, needs `lb_policy = peak_ewma`) is the OracleFilter: every request waits in one queue and the head goes to the server with a free worker and a pacing slot whose known ServiceScenario gives the least service time ([design.md#oraclefilter](design.md#oraclefilter)) |
 | `lb_filter_margin` | float, `>= 1`, finite | `1` | FilterMargin `γ` of the PeakEwmaDeadline: a backend is refused when `γ ×` its ProvisionalCurrentRtt exceeds the request's time left; `1` is the plain test. Used only by `lb_filter = deadline_provisional_rtt`, validated always ([design.md#peakewmadeadline](design.md#peakewmadeadline)) |
 | `lb_probe_tau_ms` | float, ms, `>= 0`, finite | `0` | FilterProbe `τ`: a backend the PeakEwmaDeadline refuses still gets the request with probability `1 − e^(−Δt/τ)` if it has nothing pending, Δt the time since it last got one; `0` turns probing off. Used only by `lb_filter = deadline_provisional_rtt`, validated always ([design.md#filterprobe](design.md#filterprobe)) |
 | `lb_tb_slo_ms` | float, ms, `> 0`, finite; required with `lb_filter = token_bucket` | `0` (unset) | TokenRate: the SLO an answered attempt's latency is judged against. Validated always (`0` or finite `> 0`), used only by `lb_filter = token_bucket` ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)) |
@@ -19,6 +19,9 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | `lb_tb_min_rate_frac` | float, `0 < x <= 1`, finite | `0.1` | TokenRate floor `r_min = lb_tb_min_rate_frac × init_r` ([design.md#tokenbucketfilter](design.md#tokenbucketfilter)) |
 | `lb_bbr_init_cwnd` | u32, attempts, `>= 4` | `10` | BbrFilter initial Cwnd of every backend (Linux `TCP_INIT_CWND`). Validated always, used only by `lb_filter = bbr` ([design.md#bbrfilter](design.md#bbrfilter)) |
 | `lb_hopeless_drop` | `true` \| `false` | `false` | HopelessDrop: a waiting first attempt whose time left is below every backend's RTprop (BBR's, or the HostRtprop) is answered `503` at once. `true` needs `lb_filter` `deadline_provisional_rtt`, `queue_rtprop`, `queue_rtprop_probe` or `bbr` ([design.md#hopelessdrop](design.md#hopelessdrop)) |
+| `lb_oracle_scenarios` | JSON array of ServiceScenario objects, one per backend in `backends` order, each with its `stream` | none | The OracleFilter's ScenarioMirrors: what each server was given as `service_scenario`. Required with `lb_filter = oracle`, rejected otherwise ([design.md#scenariomirror](design.md#scenariomirror)) |
+| `lb_oracle_seed` | u64 | none | The servers' `seed`, for MarkovSchedule draws. Required with `lb_filter = oracle`, rejected otherwise ([design.md#scenariomirror](design.md#scenariomirror)) |
+| `lb_oracle_workers` | comma-separated u32 `>= 1`, one per backend | none | Each server's `n_worker_threads` (`k`). Required with `lb_filter = oracle`, rejected otherwise ([design.md#oraclefilter](design.md#oraclefilter)) |
 | `ewma_beta` | float, `0 <= ewma_beta <= 1` | `0.7` | Weight of the old value in each EwmaLatency update ([design.md#ewmalatency](design.md#ewmalatency)) |
 
 ## Constants
@@ -29,6 +32,7 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | `DEADLINE_FILTER_CONFIDENCE` | `0.99` | A backend passes the DeadlineFilter if the request finishes there in time with at least this probability ([design.md#deadlinefilter](design.md#deadlinefilter)) |
 | `DEADLINE_FILTER_MISS` | `0.01` | `1 - DEADLINE_FILTER_CONFIDENCE`: the largest allowed late probability |
 | `QUEUE_WINDOW_ROUNDS` | `10` | Rounds over which the QueueRtpropFilter takes the largest QueueWaves ([design.md#queuertpropfilter](design.md#queuertpropfilter)) |
+| `ORACLE_WORKERS` | `1` | Ingress workers under `lb_filter = oracle`: one balancer, one OracleQueue ([design.md#oraclefilter](design.md#oraclefilter)) |
 | `PEAK_EWMA_DECAY_MS` | `10_000` | `tau` of the PeakEwmaRtt's time-based weight ([design.md#peakewmartt](design.md#peakewmartt)) |
 | `PEAK_EWMA_AGGREGATION_MS` | `100` | New RTT samples are folded at most this often per Ingress worker |
 | `PEAK_EWMA_MAX_SAMPLES` | `1_000` | RTT samples kept per backend between two folds |
@@ -189,6 +193,17 @@ kept) and the CleanRtprop in place of the HostRtprop, used by the PeakEwmaDeadli
 The CleanRtprop of `s`: its smallest CleanSample latency, or none when it has none or the smallest is older than
 10 s (`HOST_RTPROP_WINDOW_NS`). See [design.md#cleanrtprop](design.md#cleanrtprop).
 
+### `oracle_try(lb, now_ns: u64) -> nothing`, `oracle_on_end(lb, s: u32) -> nothing`
+With `lb_filter = oracle`: `oracle_try` sends the head of the OracleQueue to the eligible backend with the least
+OracleEstimate, repeatedly, until the queue is empty or no backend is eligible; `admit_peak` and `retry_peak` append
+to the queue and call it, `scan_peak` calls it every tick. The Frontend calls `oracle_on_end` once per attempt picked
+under this filter, when it answers, ends without an answer, or its request ends before it was sent. See
+[design.md#oraclefilter](design.md#oraclefilter).
+
+### `oracle_estimate(lb, s: u32, now_ns: u64) -> float | +infinity`, `mirror_state(m, now_ns: u64) -> ScenarioState`
+The OracleEstimate of backend `s` in seconds, and the state of a ScenarioMirror at `now_ns`. See
+[design.md#oraclefilter](design.md#oraclefilter) and [design.md#scenariomirror](design.md#scenariomirror).
+
 ### `bbr_choose(lb, worker, L, remaining_ns: i64 | none) -> u32 | Dropped`
 With `lb_filter = bbr`, the `choose` of the PeakEwmaDeadline's admission, LbRetry pick and scan: the lowest
 PeakEwmaCost among the backends whose Cwnd has room and whose PacingRate allows a send now. See
@@ -208,5 +223,6 @@ A copy of the ForwardLog in append order, for the Ingress's `<output_path>.forwa
 
 ## Uses
 
-- [../../sampling/api.md](../../sampling/api.md): `derive_seed`, `rng_new`, `uniform_int`, `STREAM_INGRESS_LB`
+- [../../sampling/api.md](../../sampling/api.md): `derive_seed`, `rng_new`, `uniform_int`, `next_unit`, `STREAM_INGRESS_LB`, `STREAM_SERVER_SCENARIO` (ScenarioMirror)
+- [../../server/service_scenario/api.md](../../server/service_scenario/api.md): the `service_scenario` format, its validation, `state_at` and `markov_state` (ScenarioMirror)
 - [../heartbeat_monitor/api.md](../heartbeat_monitor/api.md): `is_live`, `HeartbeatMonitor`
