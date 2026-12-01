@@ -424,9 +424,12 @@ function draw_availability(output_dir, done, swept_keys):
         s = availability_series(rows, round(slo_ms * 1_000_000))
         t_end_s = s[last].x + AVAILABILITY_WINDOW_MS / 2000
         gc = gc_events(pdir, [0 ..= I-1], origin(pdir, "loadgen.summary.json"), t_end_s)   # GcOverlay
-        lines.append((label as in the QueueLengthPlot, s, gc, the point's color index))
+        bound = capacity_bound(pdir, t_end_s)                         # CapacityBound, or none
+        lines.append((label as in the QueueLengthPlot, s, gc, bound, the point's color index))
     if lines is empty: delete output_dir/plots/availability.html if it exists; return
-    one plot; for each line: a line with small markers through s, in the point's color
+    one plot; for each line: a line with small markers through s, in the point's color, and, if its bound is not
+    none, a dashed step line (horizontal, then vertical) through the bound in the same color, named
+    "<label> capacity bound"
     overlay each line's gc as in [GcOverlay](#gcoverlay), from y 0 to 1
     x-axis linear, label "time since the load generator's run start (s)"; y-axis linear 0 to 1, label "availability"
     legend with the labels when there is more than one line
@@ -471,6 +474,56 @@ Worked example, `slo_ms = 50` (`slo_ns = 50_000_000`):
 | No `loadgen.summary.json` `run_start_unix_ns` (a run made before it) | Line drawn, no GC overlay |
 | No `server_<k>.gc.csv` for any instance | Line drawn, no GC overlay |
 | No done point drawable | No `availability.html`; an earlier one is deleted |
+
+## CapacityBound
+
+The **CapacityBound** of a point is the highest availability it could sustain in steady state at each moment: the
+servers' combined capacity divided by the offered rate, capped at 1. When capacity falls below the offered rate, at
+most that fraction of the requests can be served, whatever the Ingress does; the rest must miss the SLO. It is drawn
+dashed in the [AvailabilityPlot](#availabilityplot).
+
+```
+function capacity_bound(pdir, t_end_s):           # -> list of (x_s, bound), a step function | none
+    params = pdir/params.json; S = dict(params.server_args); G = dict(params.loadgen_args)
+    if S.workload not in {sleep, sleep_constant}: return none      # CPU-bound workloads: cores, not workers, limit
+    Wk = S.n_worker_threads; I = params.server_instances
+    origin = run_start_unix_ns of pdir/loadgen.summary.json        # the time base of the AvailabilityPlot
+    for k in 0 ..= I-1:                                            # cap[k]: steps (x_s, req/s)
+        sc = the entry of params.scenarios whose service_scenario has "stream" == k
+        if sc exists and pdir/server_<k>.scenario.csv exists:      # ScenarioAssignment
+            rate(state) = 0 if state.stall else Wk * 1e6 / state.service_us
+            cap[k] = [ ((unix_ns - origin) / 1e9, rate(state)) for each row of server_<k>.scenario.csv ]
+        else if S.response_rate is set:
+            base = Wk * S.response_rate                            # 1 / response_rate s per request and worker
+            if params.freeze is not none and params.freeze.instance == k:
+                cap[k] = [(0, base), (params.freeze.freeze_after_ms / 1000, 0)]   # WorkerFreeze, see below
+            else: cap[k] = [(0, base)]
+        else: return none
+    offered = steps of G.rate_schedule as (start_s, rate) if set, else [(0, G.global_rate)]   # RateSchedule
+    xs = sorted set of every step time of cap[*] and offered, clamped to [0, t_end_s], plus 0
+    return [ (x, min(1, sum(value of cap[k] at x) / (value of offered at x))) for x in xs ]
+                                                   # value at x: the last step at or before x (before the first: first)
+```
+
+- **Steady state.** It ignores backlog and slack: right after capacity drops, requests already queued within their
+  SLO can still finish, so availability may sit above the bound for up to about an SLO; and capacity spent on
+  duplicate work (hedges) or lost to a stuck window is not subtracted, so real availability can sit below it.
+- **Time base.** ScenarioClock rows carry `unix_ns`, converted with the load generator's run start like the
+  GcOverlay. A WorkerFreeze has no recorded time: it starts `freeze_after_ms` after the frozen server's first
+  admitted `/ping`, taken here as the load generator's run start (the first request arrives within milliseconds).
+- **Not drawn** for `cpu_burn` and `message_buffer` (their capacity depends on cores), or when a needed value is
+  missing (no `response_rate` and no scenario).
+
+Worked example, `n_worker_threads = 40`:
+
+| Servers | Offered | Capacity | Bound | Check |
+|---|---|---|---|---|
+| both fast (400 ms) | 120 | 100 + 100 | 1 | min(1, 200 / 120) |
+| one down, one fast | 120 | 0 + 100 | 0.8333 | 100 / 120 |
+| one crawl (1.6 s), one fast | 120 | 25 + 100 | 1 | 125 >= 120 |
+| near (1.25 s) + slow (800 ms) | 120 | 32 + 50 | 0.6833 | 82 / 120 |
+| both fast, RateSchedule step 200 | 200 | 100 + 100 | 1 | 200 / 200 |
+| one frozen (freeze run) | 120 | 0 + 2.5 × 40 | 0.8333 | `response_rate = 2.5` |
 
 ## StartSlackHistogram
 

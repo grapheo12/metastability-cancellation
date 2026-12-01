@@ -86,3 +86,4 @@
 | 0.23.0 | 2026-11-28T00:00:00Z | Child bump: config 0.33.0 (`rate_schedule`) |
 | 0.23.1 | 2026-11-28T02:57:45Z | Child bump: config 0.33.1 (two-server availability benchmark recipes) |
 | 0.24.0 | 2026-11-30T00:00:00Z | Child bump: config 0.34.0 (`lb_hopeless_drop`) |
+| 0.25.0 | 2026-11-30T00:00:00Z | Child bump: result_plotter 0.25.0 (CapacityBound) |
