@@ -258,3 +258,4 @@
 | 0.72.1 | 2026-11-30T00:00:00Z | Child bump: benchmark_runner 0.24.0 (config 0.34.0) |
 | 0.73.0 | 2026-11-30T00:00:00Z | Glossary CapacityBound. Child bump: benchmark_runner 0.25.0 (result_plotter 0.25.0) |
 | 0.74.0 | 2026-11-30T00:00:00Z | Glossary QueueRtpropFilter, QueueWaves; `lb_filter` value `queue_rtprop`. Child bump: ingress 0.22.0 (load_balancer 0.29.0) |
+| 0.74.1 | 2026-12-01T00:00:00Z | Child bump: ingress 0.22.1 (load_balancer 0.30.0) |

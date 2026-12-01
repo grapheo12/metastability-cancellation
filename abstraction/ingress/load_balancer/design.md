@@ -1530,9 +1530,19 @@ function rtprop(lb, s):                          # BBR's RTprop under the BbrFil
 function hopeless(lb, remaining_ns):
     if not lb.hopeless_drop: return false
     L = the LiveSet (as in choose, without exclude or avoid)
+    if lb.filter == bbr:                                           # ProbeRttSkip
+        L = [s for s in L if lb.bbr[s].mode != PROBE_RTT]          # its RTprop is being re-measured
+        if L is empty: return false
     if some s in L has rtprop(lb, s) none: return false            # an unmeasured backend might be fast
     return remaining_ns < min(rtprop(lb, s) for s in L)            # i64 against u64 ns; each read under its lock
 ```
+
+- **ProbeRttSkip.** Under the BbrFilter, a backend in PROBE_RTT does not count: BBR enters PROBE_RTT in the same
+  update that replaces an expired RTprop with the next sample ([BbrModel](#bbrmodel)), and that sample may carry a
+  whole queue (seconds). Counting it could make every request hopeless; then nothing is sent, PROBE_RTT never sees
+  the round it needs to end, and the RTprop is never re-measured. Left out, the backend is sent the few attempts its
+  PROBE_RTT Cwnd allows, whose answers lower the RTprop again. Other modes count: STARTUP, DRAIN and PROBE_BW hold an
+  RTprop that is not being replaced. The HostRtprop (other filters) has no PROBE_RTT and is used as before.
 
 - **Where.** `admit_peak` checks it before a first attempt would wait, `scan_peak` for every waiting first attempt
   next to the deadline test ([PeakEwmaDeadline](#peakewmadeadline)). Refused LbRetries are never dropped (their
@@ -1548,6 +1558,15 @@ Worked example (two backends):
 | none, 450 ms | 10 ms | no | backend 0 unmeasured |
 | 400 ms, 450 ms | 3 s | no | waits as before |
 | 400 ms, 450 ms | 399 ms, `lb_hopeless_drop = false` | no | switched off |
+
+Under the BbrFilter, with each backend's mode:
+
+| RTprop 0 (mode), RTprop 1 (mode) | Time left | Dropped | Check |
+|---|---|---|---|
+| 400 ms (STARTUP), 6 s (PROBE_RTT) | 399 ms | yes | backend 1 skipped: 399 < 400 |
+| 400 ms (STARTUP), 6 s (PROBE_RTT) | 3 s | no | 3 s < 400 ms is false (counted, 6 s would drop it) |
+| 67 s (PROBE_RTT), 6 s (PROBE_RTT) | 3 s | no | every backend skipped |
+| 67 s (STARTUP), 6 s (PROBE_BW) | 3 s | yes | no backend skipped: 3 s < 6 s |
 
 ## QueueRtpropFilter
 
