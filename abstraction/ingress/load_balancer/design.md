@@ -1831,7 +1831,8 @@ procedure oracle_try(lb, now):        # each scan tick
 function pick(e):                      # the server for entry e now, or none
     C = the LiveSet without the backends e's request already tried (RetryElsewhere),
         or the whole LiveSet if that leaves none
-    E = [s for s in C if oracle_eligible(s, now)]
+    E = [s for s in C if oracle_eligible(s, now)
+                       and (e has no RequestDeadline or oracle_estimate(s, now) * 1e9 <= float(remaining_ns of e))]   # OracleFit
     if E is empty: return none
     return the s in E with the least oracle_estimate(s, now); ties: the lowest backend index
 
@@ -1850,6 +1851,10 @@ procedure oracle_on_end(s):           # the attempt at s answered (response head
   answered `503` at admission or at the next tick, wherever it waits in the queue. It ignores the queue wait, the
   gate and pacing, so it drops only what no server could serve in time even if sent now; a request can still finish
   late after waiting for a worker or behind the head. LbRetries are never dropped, as in [HopelessDrop](#hopelessdrop).
+- **OracleFit.** A server is a candidate for an entry only if its OracleEstimate fits in the entry's time left. When
+  no server fits now (the fast one is paced or full, the others too slow), the head is not sent elsewhere: the
+  OracleQueue stalls until a slot opens on a server that fits, or the head is dropped (its RequestDeadline passes, or
+  OracleHopeless). A request is never sent where it cannot finish in time.
 - **RetryBypass.** An LbRetry that no eligible server can take is passed over, not waited on: with two backends a
   retry may only go to the backend its request has not tried, and when that one is stalled the retry would otherwise
   block every request behind it until its first attempt answers. First attempts keep head-of-line order.
@@ -1881,6 +1886,16 @@ armed at `t = 0`:
 
 Two servers both eligible at `t = 1 s`, A fast (0.4 s), B crawl (1.6 s): the head goes to A. Both fast: to the lower
 index.
+
+OracleFit, A fast (0.4 s) and B crawl (1.6 s):
+
+| A | B | Head's time left | Sent to | Check |
+|---|---|---|---|---|
+| eligible | eligible | 3 s | A | least estimate, `0.4 <= 3` |
+| paced | eligible | 3 s | B | `1.6 <= 3` |
+| paced | eligible | 1 s | none: the queue stalls | `1.6 > 1`; A is paced |
+| paced | eligible | 0.4 s | none | `1.6 > 0.4`; A fits once its slot opens |
+| eligible | eligible | 0.4 s | A | `0.4 <= 0.4` |
 
 OracleHopeless (`lb_hopeless_drop = true`) and OracleEdf, two servers:
 

@@ -40,3 +40,4 @@
 | 0.32.1 | 2026-12-01T00:00:00Z | OracleFilter: `oracle_admit` (send at once only with no head waiting, never send waiting entries inside an admission); every late first attempt is dropped, wherever it waits; `ORACLE_TICK_MS = 1` |
 | 0.33.0 | 2026-12-01T00:00:00Z | OracleFilter: `lb_oracle_queue` (`fifo` default, `edf`: OracleEdf, earliest RequestDeadline first); OracleHopeless (`lb_hopeless_drop = true` with `oracle`: drop a first attempt whose time left is below the shortest current service time of the servers not stalled); worked examples |
 | 0.34.0 | 2026-12-01T00:00:00Z | OracleFilter RetryBypass: an LbRetry with no eligible server is passed over instead of blocking the OracleQueue; `pick` factored out |
+| 0.35.0 | 2026-12-01T00:00:00Z | OracleFit: `pick` keeps only servers whose OracleEstimate fits in the entry's time left; the OracleQueue stalls when none fits; worked example |
