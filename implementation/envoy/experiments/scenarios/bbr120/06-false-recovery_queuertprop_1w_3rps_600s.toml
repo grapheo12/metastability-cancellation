@@ -1,0 +1,75 @@
+# ONE WORKER THREAD per server (n_worker_threads = 1): a fast server serves 2.5 req/s, so the load is scaled to
+# 3 req/s (60% of 2 x 2.5, as 120 req/s is of 2 x 100) and the run to 600 s with the relapses schedule stretched
+# 5x (down 215-270 s, fast 270-275 s, down 275-330 s, crawl 330-420 s). Otherwise as 06-false-recovery_queuertprop120.toml.
+# QueueRtpropFilter at 120 req/s (4 s SLO, HopelessDrop) on the false recovery recipe (06-false-recovery.toml): the BBR run of the same recipe
+# (06-false-recovery_bbr120.toml) with BBR replaced by its estimates alone: keep a backend when (q_max + 1) x HostRtprop <= time
+# left. One of the two recipes most likely to collapse under BBR. Only global_rate, slo_ms and the filter differ from the recipe.
+# Test whether a brief recovery draws traffic back before A can sustain it.
+# Use the runner from the impl/envoy checkout and pass this config by absolute path.
+
+[repo]
+url = "https://github.com/grapheo12/metastability-cancellation.git"
+
+[[machines.server]]
+host = "172.31.30.174"   # A, instance 0
+user = "ubuntu"
+ssh_key = "~/.ssh/id_ed25519_bench"
+data_addr = "172.31.30.174"
+
+[[machines.server]]
+host = "172.31.21.15"   # B, instance 1
+user = "ubuntu"
+ssh_key = "~/.ssh/id_ed25519_bench"
+data_addr = "172.31.21.15"
+
+[machines.client]
+host = "local"
+
+[server]
+listen_port = 8080
+instances = 1   # Per server machine
+workload = "sleep_constant"
+seed = 0
+initial_stall_ms = 0
+n_worker_threads = 1
+queue_discipline = "edf"
+response_bytes = 128
+scenario_by_instance = { "0" = "relapses", "1" = "steady_fast" }
+
+[load_gen]
+arrival_rng = "native"
+seed = 0
+num_clients = 16
+global_rate = 3
+request_bytes = 128
+slo_ms = 4000
+duration_s = 600
+n_waiting_requests = 500
+max_retries = 0
+initial_stall_ms = 0
+slo_cancel = false
+drain_timeout_ms = 30000
+
+[ingress]
+forward_mode = "hedge"
+machine = "client"
+listen_port = 9090
+lb_policy = "peak_ewma"
+heartbeat_timeout_ms = 0
+lb_retry_policy = "anxious"
+lb_max_retries = 1
+lb_retry_anxiety_ratio = 0.8
+lb_retry_late_factor = 0.1
+lb_filter = "queue_rtprop"  # QueueRtpropFilter (abstraction/ingress/load_balancer/design.md#queuertpropfilter)
+lb_hopeless_drop = true  # HopelessDrop
+
+[run]
+cooldown_s = 2
+
+[scenarios.relapses]
+states = { fast = { service_us = 400000 }, down = { stall = true }, crawl = { service_us = 1600000 } }
+schedule = [[0, "fast"], [215000, "down"], [270000, "fast"], [275000, "down"], [330000, "crawl"], [420000, "fast"]]
+
+[scenarios.steady_fast]
+states = { fast = { service_us = 400000 } }
+schedule = [[0, "fast"]]
