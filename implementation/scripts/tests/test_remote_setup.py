@@ -1,5 +1,5 @@
 # Tooling language: Python 3.11+ (shared tool implementation/scripts)
-# Source: abstraction/benchmark_runner/remote_setup/design.md (remote_setup v0.4.1)
+# Source: abstraction/benchmark_runner/remote_setup/design.md (remote_setup v0.5.0)
 import os
 import re
 import tempfile
@@ -27,6 +27,13 @@ class ManifestTest(unittest.TestCase):
             return remote_setup.read_manifest(f.name, lang)
         finally:
             os.unlink(f.name)
+
+    # Design: abstraction/benchmark_runner/remote_setup/design.md#sourcepin
+    def test_branch_lang(self):
+        self.assertEqual(remote_setup.branch_lang("impl/envoy"), "envoy")
+        self.assertEqual(remote_setup.branch_lang("validation/envoy-god"), "envoy")
+        self.assertIsNone(remote_setup.branch_lang("validation/go"))
+        self.assertIsNone(remote_setup.branch_lang("main"))
 
     # Design: abstraction/benchmark_runner/remote_setup/design.md#buildmanifest
     def test_good_and_bad(self):

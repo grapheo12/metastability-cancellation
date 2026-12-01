@@ -129,7 +129,7 @@ Regenerate from the repository root with `python3 implementation/spec_tools/trac
 | Design subsection | Implementation (file:line) |
 |---|---|
 | [Structure](#structure) | [bench.py:91](../../implementation/scripts/bench.py#L91) |
-| [Run flow](#run-flow) | [bench.py:44](../../implementation/scripts/bench.py#L44), [bench.py:62](../../implementation/scripts/bench.py#L62), [bench.py:72](../../implementation/scripts/bench.py#L72), [bench.py:91](../../implementation/scripts/bench.py#L91), [bench.py:138](../../implementation/scripts/bench.py#L138), [bench.py:153](../../implementation/scripts/bench.py#L153), [bench.py:165](../../implementation/scripts/bench.py#L165), [remote_setup.py:196](../../implementation/scripts/benchrunner/remote_setup.py#L196) |
+| [Run flow](#run-flow) | [bench.py:44](../../implementation/scripts/bench.py#L44), [bench.py:62](../../implementation/scripts/bench.py#L62), [bench.py:72](../../implementation/scripts/bench.py#L72), [bench.py:91](../../implementation/scripts/bench.py#L91), [bench.py:138](../../implementation/scripts/bench.py#L138), [bench.py:153](../../implementation/scripts/bench.py#L153), [bench.py:165](../../implementation/scripts/bench.py#L165), [remote_setup.py:208](../../implementation/scripts/benchrunner/remote_setup.py#L208) |
 | [Why setup happens once](#why-setup-happens-once) | [bench.py:105](../../implementation/scripts/bench.py#L105) |
 | [Interrupts](#interrupts) | [bench.py:129](../../implementation/scripts/bench.py#L129) |
 <!-- trace:end -->

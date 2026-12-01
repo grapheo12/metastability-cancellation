@@ -1,5 +1,5 @@
 # Tooling language: Python 3.11+ (shared tool implementation/scripts)
-# Source: abstraction/benchmark_runner/remote_setup/design.md (remote_setup v0.4.1)
+# Source: abstraction/benchmark_runner/remote_setup/design.md (remote_setup v0.5.0)
 """SourcePin, BuildManifest, and per-machine clone/checkout/tool check/build."""
 
 import os
@@ -14,6 +14,7 @@ from .transport import quote
 # API: abstraction/benchmark_runner/remote_setup/api.md#constants
 MANIFEST_PATH = "implementation/{lang}/benchmark_manifest.toml"
 BRANCH_PREFIX = "impl/"
+VALIDATION_PREFIX = "validation/"  # ValidationBranch
 PROGRAMS = ("server", "loadgen", "ingress")
 MANIFEST_KEYS = {"lang", "required_tools", "build", "binaries"}
 OPTIONAL_MANIFEST_KEYS = {"thread_env", "gc_trace_env", "gc_trace_regex"}
@@ -73,14 +74,25 @@ def _git(repo_root, *args):
 
 
 # Design: abstraction/benchmark_runner/remote_setup/design.md#sourcepin
+def branch_lang(branch):
+    """The pinned language of impl/<lang> or of a ValidationBranch validation/<lang>-<name>; None otherwise."""
+    if branch.startswith(BRANCH_PREFIX):
+        return branch[len(BRANCH_PREFIX):]
+    rest = branch[len(VALIDATION_PREFIX):] if branch.startswith(VALIDATION_PREFIX) else ""
+    if "-" in rest:
+        return rest.split("-", 1)[0]
+    return None
+
+
+# Design: abstraction/benchmark_runner/remote_setup/design.md#sourcepin
 def source_pin(repo_url, repo_root):
     """Pin the operator's current impl/<lang> branch and HEAD, checked against repo_url."""
     code, branch, _ = _git(repo_root, "symbolic-ref", "--short", "-q", "HEAD")
     if code != 0 or not branch:
         raise PinError("HEAD is detached; check out an impl/<lang> branch")
-    if not branch.startswith(BRANCH_PREFIX):
+    lang = branch_lang(branch)
+    if lang is None:
         raise PinError(f"on branch {branch}; check out an impl/<lang> branch")
-    lang = branch[len(BRANCH_PREFIX):]
     _, dirty, _ = _git(repo_root, "status", "--porcelain", "--untracked-files=no")
     if dirty:
         raise PinError("tracked files are modified or staged; commit your changes first")
