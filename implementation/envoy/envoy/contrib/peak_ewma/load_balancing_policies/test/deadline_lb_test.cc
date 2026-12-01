@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.29.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.30.0)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -330,6 +330,48 @@ TEST_F(PeakEwmaDeadlineBbrTest, HopelessDropAtAdmission) {
   EXPECT_EQ(lb_->queueLength(), 0u);
   auto fits = request(400 * kMs);
   EXPECT_NE(lb_->chooseHost(&fits->context).host, nullptr); // 400 < 400 is false: sent
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
+TEST_F(PeakEwmaDeadlineBbrTest, HopelessDropSkipsHostsInProbeRtt) {
+  setHost(0, 100, 0);
+  setHost(1, 300, 0);
+  const int64_t base = mono_ns_;
+  auto answered = [&](size_t i, int64_t sent_ms, int64_t answered_ms) {
+    const BbrSendTag tag = bbr(i).onSend(base + sent_ms * kMs, [] { return uint64_t{0}; });
+    bbr(i).onAnswer(tag, base + answered_ms * kMs, [] { return uint64_t{0}; });
+  };
+  answered(0, 0, 400);         // host 0: RTprop 400 ms
+  answered(1, 0, 400);         // host 1: RTprop 400 ms, stamped at 0.4 s
+  answered(1, 500, 11100);     // expired: RTprop = 10.6 s, and host 1 enters PROBE_RTT
+  ASSERT_EQ(bbr(1).snapshot().mode, BbrMode::ProbeRtt);
+  ASSERT_NE(bbr(0).snapshot().mode, BbrMode::ProbeRtt);
+  mono_ns_ = base + 20000 * kMs; // the balancer's clock past every pacing slot
+  auto doomed = request(399 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&doomed->context).host, nullptr); // host 1 skipped: 399 < 400, dropped
+  EXPECT_EQ(lb_->queueLength(), 0u);
+  auto fits = request(3000 * kMs);
+  EXPECT_NE(lb_->chooseHost(&fits->context).host, nullptr); // counted, 10.6 s would have dropped it
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
+TEST_F(PeakEwmaDeadlineBbrTest, HopelessDropDropsNothingWhenEveryHostIsInProbeRtt) {
+  setHost(0, 100, 0);
+  setHost(1, 300, 0);
+  const int64_t base = mono_ns_;
+  auto answered = [&](size_t i, int64_t sent_ms, int64_t answered_ms) {
+    const BbrSendTag tag = bbr(i).onSend(base + sent_ms * kMs, [] { return uint64_t{0}; });
+    bbr(i).onAnswer(tag, base + answered_ms * kMs, [] { return uint64_t{0}; });
+  };
+  answered(0, 0, 400);
+  answered(1, 0, 400);
+  answered(0, 500, 67000);     // RTprop 66.5 s, PROBE_RTT
+  answered(1, 500, 11500);     // RTprop 11 s, PROBE_RTT
+  ASSERT_EQ(bbr(0).snapshot().mode, BbrMode::ProbeRtt);
+  ASSERT_EQ(bbr(1).snapshot().mode, BbrMode::ProbeRtt);
+  mono_ns_ = base + 70000 * kMs;
+  auto r = request(3000 * kMs);
+  EXPECT_NE(lb_->chooseHost(&r->context).host, nullptr); // every host skipped: not dropped, sent within the cwnd
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#attemptloss

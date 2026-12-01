@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.29.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.30.0)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -571,8 +571,13 @@ bool PeakEwmaDeadlineLoadBalancer::hopeless(int64_t remaining_ns) const {
     return false;
   }
   int64_t min_rtt = std::numeric_limits<int64_t>::max();
+  size_t counted = 0;
   for (const auto& host : host_sets[0]->healthyHosts()) {
     auto pending = host->typedLbPolicyData<PendingRequests>();
+    // Design: abstraction/ingress/load_balancer/design.md#hopelessdrop
+    if (bbr_init_cwnd_.has_value() && pending.has_value() && pending->bbr().snapshot().mode == BbrMode::ProbeRtt) {
+      continue; // ProbeRttSkip: its RTprop is being re-measured
+    }
     const absl::optional<int64_t> rtt =
         !pending.has_value()          ? absl::nullopt
         : bbr_init_cwnd_.has_value() ? pending->bbr().minRttNs() // BBR's RTprop
@@ -581,6 +586,10 @@ bool PeakEwmaDeadlineLoadBalancer::hopeless(int64_t remaining_ns) const {
       return false; // an unmeasured backend might be fast
     }
     min_rtt = std::min(min_rtt, *rtt);
+    ++counted;
+  }
+  if (counted == 0) {
+    return false; // every host skipped (ProbeRttSkip)
   }
   return remaining_ns < min_rtt;
 }

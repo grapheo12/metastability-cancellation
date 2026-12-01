@@ -1,5 +1,5 @@
-# Source: abstraction/ingress/design.md (ingress v0.22.0)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.29.0)
+# Source: abstraction/ingress/design.md (ingress v0.22.1)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.30.0)
 """Tests of the impl/envoy Ingress wrapper (bin/ingress.py): validation and the generated Envoy config."""
 import io
 import os
