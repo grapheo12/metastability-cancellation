@@ -1806,7 +1806,7 @@ function oracle_eligible(s, now):
 procedure oracle_admit(lb, request, now):   # admit_peak and retry_peak under this filter
     if request is a first attempt and its RequestDeadline has passed: answer 503 (filter_dropped); return
     if request is a first attempt and oracle_hopeless(lb, remaining_ns, now): answer 503 (filter_dropped); return
-    if the OracleQueue has no head (see oracle_try) and the pick below finds a server for request: send it; return
+    if the OracleQueue has no head (see oracle_try) and pick(request) finds a server: send it; return
     append request to the OracleQueue                       # older entries are sent by the scan, in order
 
 procedure oracle_try(lb, now):        # each scan tick
@@ -1814,19 +1814,26 @@ procedure oracle_try(lb, now):        # each scan tick
         remove every gone entry (its client request has ended) from the OracleQueue
         answer 503 (filter_dropped) and remove every first attempt whose RequestDeadline has passed
             or for which oracle_hopeless(lb, remaining_ns, now) holds                  # OracleHopeless
-        H = the entries that are not an LbRetry whose RequestDeadline has passed
-        head = the oldest entry of H                    if lb.oracle_queue == fifo
-               the entry of H with the least (RequestDeadline, arrival), none last   if lb.oracle_queue == edf
+        Q = the entries in queue order: arrival (fifo), or (RequestDeadline, arrival) with none last (edf)
+        head = none
+        for e in Q:
+            if e is an LbRetry and its RequestDeadline has passed: continue      # never failed, never sent late
+            if e is an LbRetry and pick(e) is none: continue                       # RetryBypass
+            head = e; break
         if head is none: return
-        C = the LiveSet without the backends head's request already tried (RetryElsewhere),
-            or the whole LiveSet if that leaves none
-        E = [s for s in C if oracle_eligible(s, now)]
-        if E is empty: return                                # head-of-line: everything waits
-        best = the s in E with the least oracle_estimate(s, now); ties: the lowest backend index
+        best = pick(head)
+        if best is none: return                              # head-of-line: everything behind it waits
         o = orc[best]
         if o.mirror is not armed: mirror_arm(o.mirror, now)  # this send is the server's first /ping
         o.inflight = o.inflight + 1; o.last_send_ns = now
         remove head; pick best for it (PendingStart, LastSentTime as in pending_add)
+
+function pick(e):                      # the server for entry e now, or none
+    C = the LiveSet without the backends e's request already tried (RetryElsewhere),
+        or the whole LiveSet if that leaves none
+    E = [s for s in C if oracle_eligible(s, now)]
+    if E is empty: return none
+    return the s in E with the least oracle_estimate(s, now); ties: the lowest backend index
 
 function oracle_hopeless(lb, remaining_ns, now):   # OracleHopeless; false unless lb_hopeless_drop
     if not lb.hopeless_drop or remaining_ns is none: return false
@@ -1843,6 +1850,9 @@ procedure oracle_on_end(s):           # the attempt at s answered (response head
   answered `503` at admission or at the next tick, wherever it waits in the queue. It ignores the queue wait, the
   gate and pacing, so it drops only what no server could serve in time even if sent now; a request can still finish
   late after waiting for a worker or behind the head. LbRetries are never dropped, as in [HopelessDrop](#hopelessdrop).
+- **RetryBypass.** An LbRetry that no eligible server can take is passed over, not waited on: with two backends a
+  retry may only go to the backend its request has not tried, and when that one is stalled the retry would otherwise
+  block every request behind it until its first attempt answers. First attempts keep head-of-line order.
 - **Head-of-line.** Only the head is sent. A retry whose RequestDeadline has passed is skipped, not removed: an LbRetry
   is never failed while its request's first attempt runs, and it leaves the queue when its request ends.
 - **Requests without a RequestDeadline** wait in the same queue and are never dropped.
