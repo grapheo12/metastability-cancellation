@@ -1,5 +1,5 @@
 # Tooling language: Python 3.11+ (shared tool implementation/scripts)
-# Source: abstraction/benchmark_runner/config/design.md (config v0.35.0)
+# Source: abstraction/benchmark_runner/config/design.md (config v0.36.0)
 """BenchConfig loading and validation, SweepExpansion, argument formatting."""
 
 import datetime
@@ -28,7 +28,7 @@ PROGRAM_PARAMS = {
                 "lb_retry_timeout_ms", "lb_retry_anxiety_ratio", "lb_retry_late_factor", "forward_mode",
                 "lb_filter_margin", "lb_probe_tau_ms", "lb_tb_slo_ms", "lb_tb_init_rate", "lb_tb_max_tokens",
                 "lb_tb_mult_dec", "lb_tb_add_inc_limit", "lb_tb_add_inc_frac", "lb_tb_min_rate_frac",
-                "lb_bbr_init_cwnd", "lb_hopeless_drop"],
+                "lb_bbr_init_cwnd", "lb_hopeless_drop", "lb_oracle_queue"],
 }
 # Design: abstraction/benchmark_runner/config/design.md#processplacement
 PLACEMENT_KEYS = ["threads", "cpu_set"]
