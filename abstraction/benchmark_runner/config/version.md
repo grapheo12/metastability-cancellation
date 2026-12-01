@@ -41,3 +41,4 @@
 | 0.34.0 | 2026-11-30T00:00:00Z | PROGRAM_PARAMS: Ingress `lb_hopeless_drop` (HopelessDrop) |
 | 0.35.0 | 2026-12-01T00:00:00Z | OracleArgs: with `ingress.lb_filter = "oracle"` the runner appends `lb_oracle_scenarios`, `lb_oracle_seed`, `lb_oracle_workers` (FORBIDDEN in configs); a scenario is required on every instance |
 | 0.36.0 | 2026-12-01T00:00:00Z | PROGRAM_PARAMS: Ingress `lb_oracle_queue` (OracleEdf) |
+| 0.37.0 | 2026-12-01T00:00:00Z | PROGRAM_PARAMS: Ingress `lb_oracle_gate` (OracleGate) |

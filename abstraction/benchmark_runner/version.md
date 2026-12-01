@@ -90,3 +90,4 @@
 | 0.26.0 | 2026-12-01T00:00:00Z | Child bump: config 0.35.0 (OracleArgs) |
 | 0.27.0 | 2026-12-01T00:00:00Z | Child bump: remote_setup 0.5.0 (ValidationBranch) |
 | 0.28.0 | 2026-12-01T00:00:00Z | Child bump: config 0.36.0 (`lb_oracle_queue`) |
+| 0.29.0 | 2026-12-01T00:00:00Z | Child bump: config 0.37.0 (`lb_oracle_gate`) |
