@@ -729,8 +729,8 @@ step functions rebuilt from per-event logs, on the Ingress's time base (`t_ns` s
 - **In flight at backend `k`** comes from the ForwardLog (`ingress.forwards.csv`, read by `read_forward_log`): every
   row, whatever its outcome, is one attempt at `server_id` that started at `t_ns − latency_ns` and ended at `t_ns`.
 - **Waiting in the Ingress queue** comes from the wait-queue trace `ingress.peak_ewma_queue.csv` (header
-  `t_ns,worker,event,wait_ns,...`), which only Ingresses with a PeakEwmaDeadline wait queue write. Absent: no
-  waiting line.
+  `t_ns,worker,event,wait_ns,...`), which only Ingresses with a PeakEwmaDeadline wait queue write; the Experiment Executor fetches it with the
+  other Ingress outputs ([../experiment_executor/design.md#point-outputs](../experiment_executor/design.md#point-outputs)). Absent: no waiting line.
 
 ```
 QUEUE_ENTER = {queued, retry_waiting}
