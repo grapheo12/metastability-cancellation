@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.37.0)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -275,7 +275,7 @@ void PeakEwmaDeadlineLoadBalancer::addPendingDataToHosts(const Upstream::HostVec
         if (server.address() == host->address()->asString()) {
           host->typedLbPolicyData<PendingRequests>()->oracle().init(static_cast<size_t>(i), server.worker_count(),
                                                                     scenarioSpecOf(server), oracle->seed(),
-                                                                    oracle->gate());
+                                                                    oracle->gate(), oracle->pace());
         }
       }
     }

@@ -1,5 +1,5 @@
-# Source: abstraction/ingress/design.md (ingress v0.26.0)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
+# Source: abstraction/ingress/design.md (ingress v0.27.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.37.0)
 """Tests of the impl/envoy Ingress wrapper (bin/ingress.py): validation and the generated Envoy config."""
 import io
 import os
@@ -200,6 +200,10 @@ class OracleFlags(unittest.TestCase):
         self.assertIsNone(error_of(self.oracle() + ["--lb_oracle_queue", "edf"]))
         self.assertEqual(error_of(self.oracle() + ["--lb_oracle_queue", "lifo"]), "lb_oracle_queue must be fifo or edf")
         self.assertIsNone(error_of(self.oracle() + ["--lb_oracle_gate", "2"]))
+        self.assertIsNone(error_of(self.oracle() + ["--lb_oracle_pace", "1.25"]))
+        self.assertEqual(error_of(self.oracle() + ["--lb_oracle_pace", "0"]), "lb_oracle_pace must be a finite number > 0")
+        self.assertEqual(error_of(BASE + ["--lb_filter", "bbr", "--lb_oracle_pace", "1.25"]),
+                         "lb_oracle_pace needs lb_filter oracle")
         self.assertEqual(error_of(self.oracle() + ["--lb_oracle_gate", "0"]), "lb_oracle_gate must be an integer >= 1")
         self.assertEqual(error_of(BASE + ["--lb_filter", "bbr", "--lb_oracle_gate", "2"]),
                          "lb_oracle_gate needs lb_filter oracle")
@@ -221,6 +225,10 @@ class OracleFlags(unittest.TestCase):
             "load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]
         self.assertTrue(tc2["oracle"]["edf"])
         self.assertEqual(o["gate"], 1)
+        self.assertEqual(o["pace"], 1.0)
+        p = ingress.parse(self.oracle() + ["--lb_oracle_pace", "1.25"])
+        self.assertEqual(ingress.envoy_config(p, backends, 9901, "/dev/null")["static_resources"]["clusters"][0][
+            "load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]["oracle"]["pace"], 1.25)
         g2 = ingress.parse(self.oracle() + ["--lb_oracle_gate", "2"])
         self.assertEqual(ingress.envoy_config(g2, backends, 9901, "/dev/null")["static_resources"]["clusters"][0][
             "load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]["oracle"]["gate"], 2)

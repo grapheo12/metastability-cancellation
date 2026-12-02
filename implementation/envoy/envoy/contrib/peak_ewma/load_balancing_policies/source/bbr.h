@@ -1,6 +1,6 @@
 #pragma once
 
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.37.0)
 // impl/envoy (cancellation testbed): the BbrFilter's per-host BbrState, Linux BBR v1 (tcp_bbr.c + tcp_rate.c) with
 // one upstream attempt per packet (abstraction/ingress/load_balancer/design.md#bbrfilter). Pure logic: times and
 // the random source are passed in. One state per host, kept in the host's PendingRequests (deadline_lb.h) and so

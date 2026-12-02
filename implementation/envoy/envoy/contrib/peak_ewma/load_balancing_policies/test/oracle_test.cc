@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.37.0)
 // validation/envoy-god: ScenarioMirror and OracleHost against the spec's worked examples.
 #include <cstdint>
 
@@ -110,6 +110,26 @@ TEST(OracleHostTest, GateTwoWorkedExample) {
     o.commit(1000 * kMs);
   }
   EXPECT_FALSE(o.eligible(5 * kS)); // 20 >= 2 x 10
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST(OracleHostTest, PaceWorkedExample) {
+  ScenarioSpec spec;
+  spec.states = {{"fast", 400000, false}, {"crawl", 1600000, false}};
+  spec.schedule = {{0, 0}, {60 * kS, 1}};
+  OracleHost o;
+  o.init(0, 10, spec, 0, /*gate=*/2, /*pace=*/1.25);
+  o.commit(0);
+  EXPECT_FALSE(o.eligible(32 * kMs - 1)); // gap floor(4e8 / 12.5) = 32 ms
+  EXPECT_TRUE(o.eligible(32 * kMs));
+  o.commit(60 * kS);
+  EXPECT_FALSE(o.eligible(60 * kS + 128 * kMs - 1)); // crawl: floor(1.6e9 / 12.5) = 128 ms
+  EXPECT_TRUE(o.eligible(60 * kS + 128 * kMs));
+  OracleHost one;
+  one.init(0, 1, spec, 0, 2, 1.25);
+  one.commit(0);
+  EXPECT_FALSE(one.eligible(320 * kMs - 1)); // k = 1: floor(4e8 / 1.25) = 320 ms
+  EXPECT_TRUE(one.eligible(320 * kMs));
 }
 
 } // namespace

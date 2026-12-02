@@ -1,7 +1,8 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.37.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/oracle.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace Envoy {
 namespace Extensions {
@@ -113,7 +114,8 @@ void ScenarioMirror::markovAdvance(uint64_t k) {
   }
 }
 
-void OracleHost::init(size_t index, uint32_t worker_count, ScenarioSpec spec, uint64_t seed, uint32_t gate) {
+void OracleHost::init(size_t index, uint32_t worker_count, ScenarioSpec spec, uint64_t seed, uint32_t gate,
+                      double pace) {
   absl::MutexLock lock(&mu_);
   if (mirror_.has_value()) {
     return; // once per host (every worker balancer calls this)
@@ -121,6 +123,7 @@ void OracleHost::init(size_t index, uint32_t worker_count, ScenarioSpec spec, ui
   index_ = index;
   k_ = std::max<uint32_t>(1, worker_count);
   gate_ = std::max<uint32_t>(1, gate);
+  pace_ = pace > 0.0 ? pace : 1.0;
   mirror_.emplace(std::move(spec), seed);
 }
 
@@ -151,7 +154,9 @@ bool OracleHost::eligible(int64_t now_ns) {
   if (static_cast<uint64_t>(inflight_) >= static_cast<uint64_t>(gate_) * k_) {
     return false; // gate (OracleGate)
   }
-  const uint64_t gap_ns = st.service_us * 1000 / k_; // 1 / (k x current_service_rate), floor
+  // OraclePace: 1 / (pace x k x current_service_rate), in binary64, floored to ns.
+  const uint64_t gap_ns = static_cast<uint64_t>(
+      std::floor(static_cast<double>(st.service_us * 1000) / (pace_ * static_cast<double>(k_))));
   return !last_send_ns_.has_value() || static_cast<uint64_t>(now_ns - *last_send_ns_) >= gap_ns;
 }
 

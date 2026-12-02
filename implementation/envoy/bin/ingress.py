@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Source: abstraction/ingress/design.md (ingress v0.26.0)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.36.0)
+# Source: abstraction/ingress/design.md (ingress v0.27.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.37.0)
 # Source: abstraction/ingress/frontend/design.md (frontend v0.11.0)
 # Source: abstraction/ingress/retry_policy/design.md (retry_policy v0.8.0)
 # Source: abstraction/ingress/upstream_pool/design.md (upstream_pool v0.1.2)
@@ -191,7 +191,7 @@ def scenario_error(v):
 def validate_oracle(args):
     """The OracleFilter's parameters: all three with lb_filter oracle, none without; parsed into args."""
     given = [n for n in ("lb_oracle_scenarios", "lb_oracle_seed", "lb_oracle_workers", "lb_oracle_queue",
-                         "lb_oracle_gate") if getattr(args, n) is not None]
+                         "lb_oracle_gate", "lb_oracle_pace") if getattr(args, n) is not None]
     if args.lb_filter != "oracle":
         if given:
             fail(f"{given[0]} needs lb_filter oracle")
@@ -236,6 +236,13 @@ def validate_oracle(args):
     if not 1 <= gate <= 2**32 - 1:
         fail("lb_oracle_gate must be an integer >= 1")
     args.lb_oracle_gate = gate
+    try:
+        pace = float(args.lb_oracle_pace if args.lb_oracle_pace is not None else "1")
+    except ValueError:
+        pace = float("nan")
+    if not (pace > 0) or pace == float("inf"):
+        fail("lb_oracle_pace must be a finite number > 0")
+    args.lb_oracle_pace = pace
 
 
 def parse(argv):
@@ -275,6 +282,7 @@ def parse(argv):
     a("--lb_oracle_workers", default=None)
     a("--lb_oracle_queue", default=None)
     a("--lb_oracle_gate", default=None)
+    a("--lb_oracle_pace", default=None)
     args = p.parse_args(argv)
     validate(args)
     return args
@@ -368,7 +376,7 @@ def oracle_config(args, backends):
         servers.append(server)
     # Design: abstraction/ingress/load_balancer/design.md#oraclefilter
     return {"oracle": {"servers": servers, "seed": str(args.lb_oracle_seed), "edf": args.lb_oracle_queue == "edf",
-                       "gate": args.lb_oracle_gate},
+                       "gate": args.lb_oracle_gate, "pace": args.lb_oracle_pace},
             "queue_tick": ORACLE_TICK}
 
 

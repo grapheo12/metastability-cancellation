@@ -213,11 +213,11 @@ Regenerate from the repository root with `python3 implementation/spec_tools/trac
 <!-- trace:begin -->
 | Design subsection | Implementation (file:line) |
 |---|---|
-| [Structure](#structure) | [ingress.py:400](../../implementation/envoy/bin/ingress.py#L400) |
+| [Structure](#structure) | [ingress.py:408](../../implementation/envoy/bin/ingress.py#L408) |
 | [Shared state](#shared-state) | not traced |
 | [Configuration validation](#configuration-validation) | [ingress.py:71](../../implementation/envoy/bin/ingress.py#L71), [ingress.py:191](../../implementation/envoy/bin/ingress.py#L191), [test_ingress.py:31](../../implementation/envoy/wrappers/test_ingress.py#L31), [test_ingress.py:70](../../implementation/envoy/wrappers/test_ingress.py#L70), [test_ingress.py:97](../../implementation/envoy/wrappers/test_ingress.py#L97), [test_ingress.py:125](../../implementation/envoy/wrappers/test_ingress.py#L125), [test_ingress.py:152](../../implementation/envoy/wrappers/test_ingress.py#L152), [test_ingress.py:184](../../implementation/envoy/wrappers/test_ingress.py#L184) |
-| [Concurrency model](#concurrency-model) | [ingress.py:520](../../implementation/envoy/bin/ingress.py#L520) |
+| [Concurrency model](#concurrency-model) | [ingress.py:528](../../implementation/envoy/bin/ingress.py#L528) |
 | [Time base](#time-base) | [convert.py:136](../../implementation/envoy/wrappers/convert.py#L136) |
-| [Shutdown](#shutdown) | [ingress.py:531](../../implementation/envoy/bin/ingress.py#L531), [convert.py:174](../../implementation/envoy/wrappers/convert.py#L174) |
-| [Why one upstream connection per client and backend](#why-one-upstream-connection-per-client-and-backend) | [ingress.py:411](../../implementation/envoy/bin/ingress.py#L411) |
+| [Shutdown](#shutdown) | [ingress.py:539](../../implementation/envoy/bin/ingress.py#L539), [convert.py:174](../../implementation/envoy/wrappers/convert.py#L174) |
+| [Why one upstream connection per client and backend](#why-one-upstream-connection-per-client-and-backend) | [ingress.py:419](../../implementation/envoy/bin/ingress.py#L419) |
 <!-- trace:end -->
