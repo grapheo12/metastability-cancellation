@@ -1,5 +1,5 @@
 # Tooling language: Python 3.11+ (shared tool implementation/scripts)
-# Source: abstraction/benchmark_runner/result_plotter/design.md (result_plotter v0.25.0)
+# Source: abstraction/benchmark_runner/result_plotter/design.md (result_plotter v0.26.0)
 """PointTable (all_points.csv), SweepPlots, ThroughputLatencyPlot, QueueLengthPlot and ForwardTimelinePlots,
 drawn as interactive HTML FigurePages with plotly."""
 
@@ -80,6 +80,8 @@ FIGURES = [
     ("estimate_error", "estimate_error", [], "linear", (0, 1)),
     # Design: abstraction/benchmark_runner/result_plotter/design.md#expectedwaitplot
     ("expected_wait", "pick_time", [], "linear", None),
+    # Design: abstraction/benchmark_runner/result_plotter/design.md#inflightqueueplot
+    ("inflight_queue", "inflight_time", [], "linear", None),
 ]
 X_LABELS = {"lg_goodput": "lg_goodput (requests/s)",
             "lg_goodput_normalized": "lg_goodput / (1 - cx_offered_fraction) (requests/s)"}
@@ -296,6 +298,9 @@ def plot(output_dir):
         if x == "forward_time":  # ForwardTimelinePlots
             draw_forward_timelines(output_dir, done, swept_keys)
             continue
+        if x == "inflight_time":  # InflightQueuePlot
+            draw_inflight_queue(output_dir, done, swept_keys)
+            continue
         fig = new_figure([title for title, _ in metrics])
         for col, (title, value) in enumerate(metrics, start=1):
             ys = []
@@ -399,6 +404,88 @@ def read_forward_log(path):
             break
         rows.append((int(parts[0]), int(parts[1]), parts[2], int(parts[3]), ewma))
     return rows
+
+
+# Design: abstraction/benchmark_runner/result_plotter/design.md#inflightqueueplot
+QUEUE_ENTER = ("queued", "retry_waiting")
+QUEUE_LEAVE = ("sent", "retry_sent", "dropped", "gone", "retry_gone")
+
+
+# Design: abstraction/benchmark_runner/result_plotter/design.md#inflightqueueplot
+def read_wait_events(path):
+    """[(t_ns, +1 | -1)] from the wait-queue trace, or None if the file is missing."""
+    if not os.path.exists(path):
+        return None
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().split("\n")
+    for line in lines[1:]:  # after the header
+        parts = line.split(",")
+        if len(parts) < 4 or not (parts[0].isdigit() and parts[3].lstrip("-").isdigit()):
+            break  # e.g. a truncated last line, or the final empty string
+        event = parts[2]
+        if event in QUEUE_ENTER:
+            out.append((int(parts[0]), 1))
+        elif event in QUEUE_LEAVE and not (event == "dropped" and int(parts[3]) == 0):
+            out.append((int(parts[0]), -1))  # a "dropped" with wait 0 never waited (admission drop)
+    return out
+
+
+# Design: abstraction/benchmark_runner/result_plotter/design.md#inflightqueueplot
+def step_series(events):
+    """[(x_s, y)] of the running sum of the deltas, all deltas of one instant applied at once, floored at 0."""
+    totals = {}
+    for t, d in events:
+        totals[t] = totals.get(t, 0) + d
+    y = 0
+    out = [(0.0, 0)]
+    for t in sorted(totals):
+        y = max(0, y + totals[t])
+        out.append((t / 1e9, y))
+    return out
+
+
+# Design: abstraction/benchmark_runner/result_plotter/design.md#inflightqueueplot
+def point_inflight_series(pdir):
+    """[(name, [(x_s, y)])]: in flight per backend (ForwardLog) and waiting in the Ingress queue, or None."""
+    forwards = read_forward_log(os.path.join(pdir, "ingress.forwards.csv"))
+    waits = read_wait_events(os.path.join(pdir, "ingress.peak_ewma_queue.csv"))
+    if forwards is None and waits is None:
+        return None
+    lines = []
+    for k in sorted({r[1] for r in forwards or []}):
+        events = []
+        for t, sid, _, latency, _ in forwards:
+            if sid == k:
+                events += [(max(0, t - latency), 1), (t, -1)]
+        lines.append((f"in flight at server {k}", step_series(events)))
+    if waits is not None:
+        lines.append(("waiting in Ingress queue", step_series(waits)))
+    return lines
+
+
+# Design: abstraction/benchmark_runner/result_plotter/design.md#inflightqueueplot
+def draw_inflight_queue(output_dir, done, swept_keys):
+    path = os.path.join(output_dir, "plots", "inflight_queue.html")
+    lines = []
+    for row in sorted(done, key=lambda r: int(r["point"])):
+        series = point_inflight_series(os.path.join(output_dir, "points", f"point_{int(row['point']):04d}"))
+        if series is None:
+            continue
+        label = ", ".join(f"{k}={_cell(row[k])}" for k in swept_keys) or f"point {row['point']}"
+        lines += [(f"{label}: {name}", s) for name, s in series]
+    if not lines:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    fig = new_figure(["inflight_queue"])
+    for label, series in lines:
+        add_line(fig, 1, (p[0] for p in series), (p[1] for p in series), label, "lines", True)
+    fig.update_traces(line_shape="hv")
+    fig.update_xaxes(title_text="time since Ingress start (s)")
+    fig.update_yaxes(title_text="requests", rangemode="tozero")
+    fig.update_layout(showlegend=True)
+    save_page(fig, path)
 
 
 # Design: abstraction/benchmark_runner/result_plotter/design.md#forwardtimelineplots

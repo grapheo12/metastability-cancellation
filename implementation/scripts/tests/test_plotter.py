@@ -1,5 +1,5 @@
 # Tooling language: Python 3.11+ (shared tool implementation/scripts)
-# Source: abstraction/benchmark_runner/result_plotter/design.md (result_plotter v0.25.0)
+# Source: abstraction/benchmark_runner/result_plotter/design.md (result_plotter v0.26.0)
 import csv
 import json
 import os
@@ -168,6 +168,34 @@ class PointTableTest(unittest.TestCase):
 def write_queue_log(pdir, k, rows):
     with open(os.path.join(pdir, f"server_{k}.queue.csv"), "w") as f:
         f.write("t_ms,queue_len\n" + "".join(f"{t},{n}\n" for t, n in rows))
+
+
+class InflightQueuePlotTest(unittest.TestCase):
+    # Design: abstraction/benchmark_runner/result_plotter/design.md#inflightqueueplot
+    def test_worked_example(self):
+        with tempfile.TemporaryDirectory() as pdir:
+            with open(os.path.join(pdir, "ingress.forwards.csv"), "w") as f:
+                f.write("t_ns,server_id,outcome,latency_ns,ewma_latency_ns,exec_ns\n"
+                        "1000000000,0,ok,400000000,1.0,\n1200000000,0,ok,500000000,1.0,\n"
+                        "2000000000,1,cancelled,100000000,1.0,\n")
+            with open(os.path.join(pdir, "ingress.peak_ewma_queue.csv"), "w") as f:
+                f.write("t_ns,worker,event,wait_ns,remaining_ns,server_id,refused\n"
+                        "100000000,0,queued,0,1,,\n100000000,0,queued,0,1,,\n300000000,0,sent,200000000,1,,\n"
+                        "400000000,0,dropped,0,1,,\n600000000,0,dropped,500000000,1,,\n70")
+            got = dict(plotter.point_inflight_series(pdir))
+            self.assertEqual(got["in flight at server 0"], [(0.0, 0), (0.6, 1), (0.7, 2), (1.0, 1), (1.2, 0)])
+            self.assertEqual(got["in flight at server 1"], [(0.0, 0), (1.9, 1), (2.0, 0)])
+            self.assertEqual(got["waiting in Ingress queue"], [(0.0, 0), (0.1, 2), (0.3, 1), (0.6, 0)])
+
+    # Design: abstraction/benchmark_runner/result_plotter/design.md#inflightqueueplot
+    def test_edge_cases(self):
+        with tempfile.TemporaryDirectory() as pdir:
+            self.assertIsNone(plotter.point_inflight_series(pdir))  # neither file
+            with open(os.path.join(pdir, "ingress.forwards.csv"), "w") as f:
+                f.write("t_ns,server_id,outcome,latency_ns,ewma_latency_ns\n500,0,ok,600,1.0\n")
+            self.assertEqual(plotter.point_inflight_series(pdir),
+                             [("in flight at server 0", [(0.0, 0), (0.0, 1), (5e-07, 0)])])  # start floored at 0, no queue line
+            self.assertEqual(plotter.step_series([(5, -1)]), [(0.0, 0), (5e-09, 0)])  # a lost enter: clamped
 
 
 class QueueLengthPlotTest(unittest.TestCase):
