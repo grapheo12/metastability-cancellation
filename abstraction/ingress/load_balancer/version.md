@@ -43,3 +43,4 @@
 | 0.35.0 | 2026-12-01T00:00:00Z | OracleFit: `pick` keeps only servers whose OracleEstimate fits in the entry's time left; the OracleQueue stalls when none fits; worked example |
 | 0.36.0 | 2026-12-01T00:00:00Z | OracleGate `lb_oracle_gate = g` (default 1): the gate is `inflight < g × k`; with `g >= 2` the two-service-time OracleEstimate is used; worked example at `g = 2` |
 | 0.37.0 | 2026-12-01T00:00:00Z | OraclePace `lb_oracle_pace = p` (default 1): the pacing gap is `floor(service_ns / (p × k))`; worked example at `p = 1.25` |
+| 0.38.0 | 2026-12-01T00:00:00Z | OracleLdf (`lb_oracle_queue = ldf`): a window of `C = Σ k` entries ordered by most time left first, refilled from a FIFO behind it (`ldf_refill`); only the window's head is sent; worked examples |

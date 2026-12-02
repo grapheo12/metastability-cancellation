@@ -97,7 +97,7 @@ function validate(params):
         lb_oracle_seed parses as u64                         else error "lb_oracle_seed must be a u64"
         lb_oracle_workers is len(backends) integers in 1 ..= 2^32-1, comma-separated
                                                              else error "lb_oracle_workers must have one integer >= 1 per backend"
-        lb_oracle_queue in {fifo, edf}                       else error "lb_oracle_queue must be fifo or edf"   # default fifo
+        lb_oracle_queue in {fifo, edf, ldf}                  else error "lb_oracle_queue must be fifo, edf or ldf"   # default fifo
         lb_oracle_gate is an integer in 1 ..= 2^32-1        else error "lb_oracle_gate must be an integer >= 1"   # default 1
         lb_oracle_pace > 0 and finite                       else error "lb_oracle_pace must be a finite number > 0"   # default 1
     else: none of lb_oracle_scenarios, lb_oracle_seed, lb_oracle_workers, lb_oracle_queue, lb_oracle_gate, lb_oracle_pace is given

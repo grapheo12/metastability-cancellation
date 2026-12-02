@@ -1768,9 +1768,15 @@ deployable policy: real servers do not publish their future.
 
 - **One queue.** Every request, first attempt or LbRetry, waits in one **OracleQueue** and is sent only from it.
   The Ingress runs a single worker under this filter (`ORACLE_WORKERS = 1`), so there is one balancer and one queue.
-  Its order is `lb_oracle_queue`: `fifo` (default, arrival order) or `edf` (**OracleEdf**: earliest RequestDeadline
-  first, ties in arrival order, no RequestDeadline last). An LbRetry keeps its request's RequestDeadline, so under
-  `edf` it goes ahead of the first attempts that arrived after its request.
+  Its order is `lb_oracle_queue`: `fifo` (default, arrival order), `edf` (**OracleEdf**: earliest RequestDeadline
+  first, ties in arrival order, no RequestDeadline last) or `ldf` (**OracleLdf**, below). An LbRetry keeps its
+  request's RequestDeadline, so under `edf` it goes ahead of the first attempts that arrived after its request.
+- **OracleLdf.** Under `ldf` the OracleQueue has two sections. **Section 1** (the **LdfWindow**) holds at most
+  `C = Σ k_s` entries (the backends' worker counts from `lb_oracle_workers`: `k × number of servers` when all have
+  `k`), ordered by **most time left first** (latest RequestDeadline first, ties in arrival order, no RequestDeadline
+  first of all). **Section 2** is FIFO. Every new entry joins section 2; whenever section 1 holds fewer than `C`
+  entries it pulls section 2's oldest (`ldf_refill`). Only section 1 supplies the head; section 2 is never sent from
+  directly.
 - **Gate.** A server with `inflight >= g × k` is never sent anything, `g` being the **OracleGate** `lb_oracle_gate`
   (default 1: only to a free worker; 2: also one wave queued behind the workers). `inflight` counts this Ingress's
   attempts in progress at the server, from the pick to the answer or the end of the attempt. With `g >= 2` a server
@@ -1812,12 +1818,18 @@ procedure oracle_admit(lb, request, now):   # admit_peak and retry_peak under th
     if the OracleQueue has no head (see oracle_try) and pick(request) finds a server: send it; return
     append request to the OracleQueue                       # older entries are sent by the scan, in order
 
+procedure ldf_refill(lb):             # OracleLdf: after every append and every removal
+    while len(section 1) < C and section 2 is not empty:
+        move section 2's oldest entry to section 1
+
 procedure oracle_try(lb, now):        # each scan tick
     loop:
-        remove every gone entry (its client request has ended) from the OracleQueue
+        remove every gone entry (its client request has ended) from the OracleQueue (both sections under ldf)
         answer 503 (filter_dropped) and remove every first attempt whose RequestDeadline has passed
             or for which oracle_hopeless(lb, remaining_ns, now) holds                  # OracleHopeless
-        Q = the entries in queue order: arrival (fifo), or (RequestDeadline, arrival) with none last (edf)
+        if lb.oracle_queue == ldf: ldf_refill(lb)
+        Q = the entries in queue order: arrival (fifo), or (RequestDeadline, arrival) with none last (edf),
+            or section 1 only by (RequestDeadline descending, arrival) with none first (ldf)
         head = none
         for e in Q:
             if e is an LbRetry and its RequestDeadline has passed: continue      # never failed, never sent late
@@ -1922,11 +1934,20 @@ OracleHopeless (`lb_hopeless_drop = true`) and OracleEdf, two servers:
 | down, down | 10 ms | no | all stalled |
 | fast, fast | 10 ms, an LbRetry | no | retries are never dropped |
 
-| Queue (arrival order: kind, RequestDeadline) | `fifo` head | `edf` head |
-|---|---|---|
-| first 5 s, first 6 s, retry 3 s | first 5 s | retry 3 s |
-| first 5 s, retry 3 s (passed), first 6 s | first 5 s | first 5 s (the late retry is skipped) |
-| first none, first 6 s | first none | first 6 s |
+| Queue (arrival order: kind, RequestDeadline) | `fifo` head | `edf` head | `ldf` head (`C >= 3`) |
+|---|---|---|---|
+| first 5 s, first 6 s, retry 3 s | first 5 s | retry 3 s | first 6 s |
+| first 5 s, retry 3 s (passed), first 6 s | first 5 s | first 5 s (the late retry is skipped) | first 6 s |
+| first none, first 6 s | first none | first 6 s | first none |
+
+OracleLdf with `C = 2`, first attempts arriving with RequestDeadlines 5, 6, 3 and 7 s:
+
+| Step | Section 1 (in order) | Section 2 (FIFO) | Head | Check |
+|---|---|---|---|---|
+| after the four arrivals | 6, 5 | 3, 7 | 6 | the first two arrivals fill the window |
+| 6 is sent | 5, 3 | 7 | 5 | refill pulls 3, the oldest of section 2, not 7 |
+| 5 is sent | 7, 3 | — | 7 | refill pulls 7 |
+| no server fits 7 now | 7, 3 | — | none sent | OracleFit: the queue stalls (3 is not sent past it) |
 
 ## ScenarioMirror
 

@@ -77,3 +77,4 @@
 | 0.25.2 | 2026-12-01T00:00:00Z | Child bump: load_balancer 0.35.0 (OracleFit) |
 | 0.26.0 | 2026-12-01T00:00:00Z | Parameter `lb_oracle_gate` and its validation. Child bump: load_balancer 0.36.0 |
 | 0.27.0 | 2026-12-01T00:00:00Z | Parameter `lb_oracle_pace` and its validation. Child bump: load_balancer 0.37.0 |
+| 0.28.0 | 2026-12-01T00:00:00Z | `lb_oracle_queue` value `ldf`. Child bump: load_balancer 0.38.0 |
