@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.37.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.38.0)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -647,9 +647,10 @@ TEST_F(PeakEwmaDeadlineQueueProbeTest, HopelessDropUsesTheCleanRtprop) {
 class PeakEwmaDeadlineOracleTest : public PeakEwmaDeadlineTest {
 protected:
   void configure(uint64_t service0_us, uint64_t service1_us, uint32_t k, bool edf = false, bool hopeless = false,
-                 uint32_t gate = 1) {
+                 uint32_t gate = 1, bool ldf = false) {
     auto* oracle = config_.mutable_oracle();
     oracle->set_seed(0);
+    oracle->set_ldf(ldf);
     oracle->set_gate(gate);
     oracle->set_edf(edf);
     config_.set_hopeless_drop(hopeless);
@@ -862,6 +863,41 @@ TEST_F(PeakEwmaDeadlineOracleTest, GateTwoQueuesOneWaveWhenItFits) {
   expectSent(*tight, 0);
   timer->invokeCallback();
   EXPECT_EQ(oracle(0).inflight(), 1u);
+}
+
+// OracleLdf worked example, C = 2 (k = 1, two servers): deadlines 5, 6, 3, 7 s.
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, LdfWindowLatestDeadlineFirstAndRefill) {
+  configure(400000, 400000, 1, /*edf=*/false, /*hopeless=*/false, /*gate=*/1, /*ldf=*/true);
+  auto x = request(9000 * kMs);
+  auto y = request(9000 * kMs);
+  lb_->chooseHost(&x->context); // host 0 full
+  lb_->chooseHost(&y->context); // host 1 full
+  Event::MockTimer* timer = expectTimer();
+  auto d5 = request(5000 * kMs);
+  auto d6 = request(6000 * kMs);
+  auto d3 = request(3000 * kMs);
+  auto d7 = request(7000 * kMs);
+  for (auto* r : {d5.get(), d6.get(), d3.get(), d7.get()}) {
+    EXPECT_EQ(lb_->chooseHost(&r->context).host, nullptr);
+  }
+  EXPECT_EQ(lb_->oracleQueueLength(), 4u);
+  advance(400);
+  oracle(0).end(); // one slot on host 0
+  expectSent(*d6, 0); // window [5, 6]: the latest deadline; 7 is still in section 2
+  for (auto* r : {d5.get(), d3.get(), d7.get()}) {
+    EXPECT_CALL(r->context, onAsyncHostSelection(_, _)).Times(0);
+  }
+  timer->invokeCallback();
+  for (auto* r : {d5.get(), d3.get(), d7.get()}) {
+    testing::Mock::VerifyAndClearExpectations(&r->context);
+  }
+  oracle(1).end(); // one slot on host 1
+  expectSent(*d5, 1); // window [5, 3] after the refill pulled 3 (the oldest), not 7
+  EXPECT_CALL(d3->context, onAsyncHostSelection(_, _)).Times(0);
+  EXPECT_CALL(d7->context, onAsyncHostSelection(_, _)).Times(0);
+  timer->invokeCallback();
+  EXPECT_EQ(lb_->oracleQueueLength(), 2u); // window [7, 3]
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#oraclefilter

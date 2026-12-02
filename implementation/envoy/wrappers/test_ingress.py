@@ -1,5 +1,5 @@
-# Source: abstraction/ingress/design.md (ingress v0.27.0)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.37.0)
+# Source: abstraction/ingress/design.md (ingress v0.28.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.38.0)
 """Tests of the impl/envoy Ingress wrapper (bin/ingress.py): validation and the generated Envoy config."""
 import io
 import os
@@ -198,7 +198,9 @@ class OracleFlags(unittest.TestCase):
         self.assertEqual(error_of(self.oracle(workers="10,0")), "lb_oracle_workers must have one integer >= 1 per backend")
         self.assertIsNone(error_of(self.oracle() + ["--lb_hopeless_drop", "true"]))
         self.assertIsNone(error_of(self.oracle() + ["--lb_oracle_queue", "edf"]))
-        self.assertEqual(error_of(self.oracle() + ["--lb_oracle_queue", "lifo"]), "lb_oracle_queue must be fifo or edf")
+        self.assertEqual(error_of(self.oracle() + ["--lb_oracle_queue", "lifo"]),
+                         "lb_oracle_queue must be fifo, edf or ldf")
+        self.assertIsNone(error_of(self.oracle() + ["--lb_oracle_queue", "ldf"]))
         self.assertIsNone(error_of(self.oracle() + ["--lb_oracle_gate", "2"]))
         self.assertIsNone(error_of(self.oracle() + ["--lb_oracle_pace", "1.25"]))
         self.assertEqual(error_of(self.oracle() + ["--lb_oracle_pace", "0"]), "lb_oracle_pace must be a finite number > 0")
@@ -224,6 +226,12 @@ class OracleFlags(unittest.TestCase):
         tc2 = ingress.envoy_config(edf, backends, 9901, "/dev/null")["static_resources"]["clusters"][0][
             "load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]
         self.assertTrue(tc2["oracle"]["edf"])
+        self.assertFalse(tc2["oracle"]["ldf"])
+        ldf = ingress.parse(self.oracle() + ["--lb_oracle_queue", "ldf"])
+        tc3 = ingress.envoy_config(ldf, backends, 9901, "/dev/null")["static_resources"]["clusters"][0][
+            "load_balancing_policy"]["policies"][0]["typed_extension_config"]["typed_config"]["oracle"]
+        self.assertTrue(tc3["ldf"])
+        self.assertFalse(tc3["edf"])
         self.assertEqual(o["gate"], 1)
         self.assertEqual(o["pace"], 1.0)
         p = ingress.parse(self.oracle() + ["--lb_oracle_pace", "1.25"])

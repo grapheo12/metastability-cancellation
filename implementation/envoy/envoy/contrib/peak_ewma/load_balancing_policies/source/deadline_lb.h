@@ -209,7 +209,7 @@ public:
   void scan();
   size_t queueLength() const { return queue_.size(); }
   size_t retryWaiters() const { return retry_waiters_.size(); }
-  size_t oracleQueueLength() const { return oracle_queue_.size(); }
+  size_t oracleQueueLength() const { return oracle_queue_.size() + oracle_window_q_.size(); }
 
 private:
   struct Entry {
@@ -268,6 +268,8 @@ private:
   void oracleTry();
   // A head waits: a first attempt, or an LbRetry neither late nor bypassed (RetryBypass).
   bool oracleHasHead(int64_t now_unix_ns);
+  // OracleLdf: ldf_refill, moving section 2's oldest entries into the LdfWindow while it has room.
+  void oracleRefill();
   // OracleHopeless: with hopeless_drop, remaining_ns is below the least current service time of the hosts not stalled.
   bool oracleHopeless(int64_t remaining_ns);
   // pick(e); with commit, inflight and last send are taken on the chosen host and the pick is traced.
@@ -287,7 +289,11 @@ private:
   const bool queue_probe_;   // QueueProbe and CleanRtprop (lb_filter = queue_rtprop_probe)
   const absl::optional<OracleConfig> oracle_; // OracleFilter (lb_filter = oracle)
   const bool oracle_edf_;                     // OracleEdf (lb_oracle_queue = edf)
-  std::list<Entry> oracle_queue_; // OracleQueue: first attempts and LbRetries, FIFO
+  std::list<Entry> oracle_queue_; // OracleQueue: first attempts and LbRetries, FIFO (section 2 under ldf)
+  // OracleLdf (lb_oracle_queue = ldf): section 1, the LdfWindow, of at most oracle_window_ entries.
+  const bool oracle_ldf_;
+  const size_t oracle_window_; // C = the sum of the Oracle servers' worker counts
+  std::list<Entry> oracle_window_q_;
   std::list<Entry> queue_;         // first attempts waiting (FilterWaitQueue, FIFO)
   std::list<Entry> retry_waiters_; // refused LB retries, re-checked every scan, never dropped
   Event::TimerPtr timer_; // created on the first enqueue, on this worker's dispatcher

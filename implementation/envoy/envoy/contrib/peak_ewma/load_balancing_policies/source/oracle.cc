@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.37.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.38.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/oracle.h"
 
 #include <algorithm>

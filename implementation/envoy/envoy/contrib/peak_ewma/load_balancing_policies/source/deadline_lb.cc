@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.37.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.38.0)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -329,7 +329,14 @@ PeakEwmaDeadlineLoadBalancer::PeakEwmaDeadlineLoadBalancer(
       hopeless_drop_(config.hopeless_drop()), queue_rtprop_(config.queue_rtprop()),
       queue_probe_(config.queue_rtprop() && config.queue_probe()),
       oracle_(config.has_oracle() ? absl::make_optional(config.oracle()) : absl::nullopt),
-      oracle_edf_(config.has_oracle() && config.oracle().edf()) {
+      oracle_edf_(config.has_oracle() && config.oracle().edf()),
+      oracle_ldf_(config.has_oracle() && config.oracle().ldf()), oracle_window_([&config]() {
+        size_t c = 0;
+        for (const auto& s : config.oracle().servers()) {
+          c += std::max<uint32_t>(1, s.worker_count());
+        }
+        return c;
+      }()) {
   for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
     addPendingDataToHosts(host_set->hosts(), token_params_, bbr_init_cwnd_, monoNowNs(), oracle_);
   }
@@ -749,7 +756,7 @@ void PeakEwmaDeadlineLoadBalancer::scan() {
   maybeAggregate();
   if (oracle_.has_value()) {
     oracleTry();
-    if (!oracle_queue_.empty() && timer_ != nullptr) {
+    if ((!oracle_queue_.empty() || !oracle_window_q_.empty()) && timer_ != nullptr) {
       timer_->enableTimer(queue_tick_);
     }
     return;
@@ -811,7 +818,10 @@ void PeakEwmaDeadlineLoadBalancer::scan() {
 
 // True if some waiting entry can be the OracleQueue's head: not gone, and not an LbRetry past its deadline.
 bool PeakEwmaDeadlineLoadBalancer::oracleHasHead(int64_t now_unix_ns) {
-  for (const auto& e : oracle_queue_) {
+  if (oracle_ldf_ && !oracle_queue_.empty()) {
+    return true; // OracleLdf: section 2 waits behind a full window
+  }
+  for (const auto& e : oracle_ldf_ ? oracle_window_q_ : oracle_queue_) {
     if (*e.gone || (e.retry && e.deadline_unix_ns - now_unix_ns <= 0)) {
       continue;
     }
@@ -852,6 +862,7 @@ PeakEwmaDeadlineLoadBalancer::oracleChoose(Upstream::LoadBalancerContext* contex
   auto gone = std::make_shared<bool>(false);
   oracle_queue_.push_back(Entry{context, deadline_ns, now, gone, 0, retry});
   trace_.queueEvent(retry ? "retry_waiting" : "queued", 0, deadline_ns - now, "");
+  oracleRefill();
   return {nullptr, std::make_unique<Handle>(std::move(gone))};
 }
 
@@ -862,36 +873,44 @@ PeakEwmaDeadlineLoadBalancer::oracleChoose(Upstream::LoadBalancerContext* contex
 void PeakEwmaDeadlineLoadBalancer::oracleTry() {
   while (true) {
     const int64_t now = nowUnixNs();
-    for (auto it = oracle_queue_.begin(); it != oracle_queue_.end();) {
-      const int64_t remaining = it->deadline_unix_ns - now;
-      const int64_t waited = now - it->queued_unix_ns;
-      if (*it->gone) {
-        trace_.queueEvent(it->retry ? "retry_gone" : "gone", waited, remaining, "");
-        it = oracle_queue_.erase(it);
-        continue;
+    for (std::list<Entry>* q : {&oracle_window_q_, &oracle_queue_}) { // both sections under ldf
+      for (auto it = q->begin(); it != q->end();) {
+        const int64_t remaining = it->deadline_unix_ns - now;
+        const int64_t waited = now - it->queued_unix_ns;
+        if (*it->gone) {
+          trace_.queueEvent(it->retry ? "retry_gone" : "gone", waited, remaining, "");
+          it = q->erase(it);
+          continue;
+        }
+        const bool has_deadline = it->deadline_unix_ns != std::numeric_limits<int64_t>::max();
+        // A first attempt past its RequestDeadline, or OracleHopeless: 503.
+        if (!it->retry && (remaining <= 0 || (has_deadline && oracleHopeless(remaining)))) {
+          Upstream::LoadBalancerContext* context = it->context;
+          q->erase(it);
+          trace_.queueEvent("dropped", waited, remaining, "");
+          context->onAsyncHostSelection(nullptr, std::string(kDroppedDetails));
+          it = q->begin(); // the callback may have changed the queue
+          continue;
+        }
+        ++it;
       }
-      const bool has_deadline = it->deadline_unix_ns != std::numeric_limits<int64_t>::max();
-      // A first attempt past its RequestDeadline, or OracleHopeless: 503.
-      if (!it->retry && (remaining <= 0 || (has_deadline && oracleHopeless(remaining)))) {
-        Upstream::LoadBalancerContext* context = it->context;
-        oracle_queue_.erase(it);
-        trace_.queueEvent("dropped", waited, remaining, "");
-        context->onAsyncHostSelection(nullptr, std::string(kDroppedDetails));
-        it = oracle_queue_.begin(); // the callback may have changed the queue
-        continue;
-      }
-      ++it;
     }
-    // Queue order: arrival (FIFO), or OracleEdf: the earliest deadline, ties in arrival order (none: int64 max).
+    oracleRefill();
+    // Queue order: arrival (FIFO); OracleEdf: the earliest deadline, ties in arrival order (none: int64 max, last);
+    // OracleLdf: the LdfWindow only, the latest deadline first (none first), ties in arrival order.
+    std::list<Entry>& heads = oracle_ldf_ ? oracle_window_q_ : oracle_queue_;
     std::vector<std::list<Entry>::iterator> order;
-    for (auto e = oracle_queue_.begin(); e != oracle_queue_.end(); ++e) {
+    for (auto e = heads.begin(); e != heads.end(); ++e) {
       order.push_back(e);
     }
     if (oracle_edf_) {
       std::stable_sort(order.begin(), order.end(),
                        [](const auto& a, const auto& b) { return a->deadline_unix_ns < b->deadline_unix_ns; });
+    } else if (oracle_ldf_) {
+      std::stable_sort(order.begin(), order.end(),
+                       [](const auto& a, const auto& b) { return a->deadline_unix_ns > b->deadline_unix_ns; });
     }
-    auto head = oracle_queue_.end();
+    auto head = heads.end();
     Upstream::HostConstSharedPtr host;
     for (const auto& e : order) {
       if (e->retry && e->deadline_unix_ns - now <= 0) {
@@ -904,14 +923,15 @@ void PeakEwmaDeadlineLoadBalancer::oracleTry() {
       head = e;
       break;
     }
-    if (head == oracle_queue_.end() || host == nullptr) {
+    if (head == heads.end() || host == nullptr) {
       return; // empty, or head-of-line: everything behind a first attempt waits
     }
     Upstream::LoadBalancerContext* context = head->context;
     const bool retry = head->retry;
     const int64_t remaining = head->deadline_unix_ns - now;
     const int64_t waited = now - head->queued_unix_ns;
-    oracle_queue_.erase(head);
+    heads.erase(head);
+    oracleRefill();
     trace_.queueEvent(retry ? "retry_sent" : "sent", waited, remaining, host->address()->asString());
     registerPending(context, host);
     context->onAsyncHostSelection(std::move(host), "");
@@ -939,6 +959,13 @@ bool PeakEwmaDeadlineLoadBalancer::oracleHopeless(int64_t remaining_ns) {
     return false; // all stalled: a stall may end in time
   }
   return static_cast<double>(remaining_ns) < least;
+}
+
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+void PeakEwmaDeadlineLoadBalancer::oracleRefill() {
+  while (oracle_ldf_ && oracle_window_q_.size() < oracle_window_ && !oracle_queue_.empty()) {
+    oracle_window_q_.splice(oracle_window_q_.end(), oracle_queue_, oracle_queue_.begin()); // section 2's oldest
+  }
 }
 
 // The pick: among the healthy hosts the request has not tried (RetryElsewhere; all if that leaves none), the eligible
