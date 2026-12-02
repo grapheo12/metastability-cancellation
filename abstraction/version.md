@@ -270,3 +270,4 @@
 | 0.77.3 | 2026-12-01T00:00:00Z | Glossary OracleFit. Child bump: ingress 0.25.2 (load_balancer 0.35.0) |
 | 0.78.0 | 2026-12-01T00:00:00Z | Glossary OracleGate; `lb_oracle_gate`. Child bump: ingress 0.26.0 (load_balancer 0.36.0) |
 | 0.78.1 | 2026-12-01T00:00:00Z | Child bump: benchmark_runner 0.29.0 (config 0.37.0) |
+| 0.79.0 | 2026-12-01T00:00:00Z | Glossary InflightQueuePlot. Child bump: benchmark_runner 0.30.0 (result_plotter 0.26.0) |

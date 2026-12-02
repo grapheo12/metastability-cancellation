@@ -41,6 +41,7 @@ function plot(output_dir):
         if figure.x == "start_slack": draw_start_slack(output_dir, done, swept_keys); continue        # StartSlackHistogram
         if figure.x == "estimate_error": draw_estimate_error(output_dir, done, swept_keys); continue  # EstimateErrorCdf
         if figure.x == "pick_time": draw_expected_wait(output_dir, done, swept_keys); continue        # ExpectedWaitPlot
+        if figure.x == "inflight_time": draw_inflight_queue(output_dir, done, swept_keys); continue   # InflightQueuePlot
         if figure.x == "x_key": draw as below
         else: draw as in ThroughputLatencyPlot; continue
         one subplot per metric of the figure, sharing the x-axis, title = metric name
@@ -64,6 +65,7 @@ function plot(output_dir):
 | `queue_length` | `time` (s since server start) | one plot: `queue_len` summed over instances, one line per done point ([QueueLengthPlot](#queuelengthplot)) | linear, from 0 |
 | `availability` | `loadgen_time` (s since the load generator's `run_start`) | one plot: Availability per `AVAILABILITY_WINDOW_MS` (1000 ms) window, one line per done point ([AvailabilityPlot](#availabilityplot)) | linear, 0 to 1 |
 | `forward_latency`, `ewma_latency` (one figure each per backend when a point has `B > 1`) | `forward_time` (s since the Ingress's `run_start`) | median and p99 per `FORWARD_BIN_MS` bin, one line per done point ([ForwardTimelinePlots](#forwardtimelineplots)) | log |
+| `inflight_queue` | `inflight_time` (s since the Ingress's `run_start`) | one plot: attempts in flight at each backend, and requests waiting in the Ingress's queue, per done point ([InflightQueuePlot](#inflightqueueplot)) | linear, from 0 |
 
 A fraction is empty when its denominator (`lg_scheduled` or `cx_sent`) is empty or `0`.
 
@@ -717,6 +719,86 @@ Worked example, one point, FailureTime 1 s (`F = 1_000_000_000` ns), latency 400
 | `forwards.csv` missing, or without an `estimate_ns` column (a run made before it) | Point left out |
 | No ok forward with an estimate | Point left out |
 | No point drawable | No `estimate_error.html`; an earlier one is deleted |
+
+## InflightQueuePlot
+
+The **InflightQueuePlot** (`inflight_queue.html`) shows, for each done point, how many of the Ingress's attempts
+were in flight at each backend and how many requests waited in the Ingress's own queue, over time. Both are exact
+step functions rebuilt from per-event logs, on the Ingress's time base (`t_ns` since its `run_start`).
+
+- **In flight at backend `k`** comes from the ForwardLog (`ingress.forwards.csv`, read by `read_forward_log`): every
+  row, whatever its outcome, is one attempt at `server_id` that started at `t_ns − latency_ns` and ended at `t_ns`.
+- **Waiting in the Ingress queue** comes from the wait-queue trace `ingress.peak_ewma_queue.csv` (header
+  `t_ns,worker,event,wait_ns,...`), which only Ingresses with a PeakEwmaDeadline wait queue write. Absent: no
+  waiting line.
+
+```
+QUEUE_ENTER = {queued, retry_waiting}
+QUEUE_LEAVE = {sent, retry_sent, dropped, gone, retry_gone}
+
+function read_wait_events(path):                   # -> list of (t_ns, +1 | -1) | none
+    if path does not exist: return none
+    out = []
+    for each line after the header:
+        t_ns, worker, event, wait_ns = its first four columns; stop at a line where t_ns or wait_ns is not a
+            decimal integer (e.g. a truncated last line)
+        if event in QUEUE_ENTER: out.append((t_ns, +1))
+        else if event in QUEUE_LEAVE and not (event == dropped and wait_ns == 0): out.append((t_ns, -1))
+        # a "dropped" with wait_ns 0 never waited (dropped at admission); other events are ignored
+    return out
+
+function step_series(events):                      # [(t_ns, delta)] -> [(x_s, y)]
+    y = 0; out = [(0.0, 0)]
+    for (t, group) in events grouped by t_ns, in increasing t_ns:     # all deltas at one instant at once
+        y = max(0, y + sum of the group's deltas)                     # a leave whose enter was lost: clamp
+        out.append((t / 1e9, y))
+    return out
+
+function point_inflight_series(pdir):              # -> list of (name, [(x_s, y)]) | none
+    F = read_forward_log(pdir/ingress.forwards.csv); W = read_wait_events(pdir/ingress.peak_ewma_queue.csv)
+    if F is none and W is none: return none
+    lines = []
+    for k in the distinct server_id of F, ascending:
+        ev = [(t - latency, +1), (t, -1) for each row (t, k, _, latency, _) of F], with t - latency floored at 0
+        lines.append(("in flight at server " + k, step_series(ev)))
+    if W is not none: lines.append(("waiting in Ingress queue", step_series(W)))
+    return lines
+
+function draw_inflight_queue(output_dir, done, swept_keys):
+    lines = []
+    for row in done, in point-id order:
+        L = point_inflight_series(output_dir/points/point_<row.point>)
+        if L is none: continue
+        label = ", ".join(k + "=" + row[k] for k in swept_keys) or ("point " + row.point)
+        for (name, s) in L: lines.append((label + ": " + name, s))
+    if lines is empty:
+        delete output_dir/plots/inflight_queue.html if it exists; return     # not an error
+    one plot; for each (label, s) in lines: a line without markers, drawn as steps (horizontal, then vertical)
+    x-axis linear, label "time since Ingress start (s)"
+    y-axis linear from 0, label "requests"
+    legend with the labels
+    save as output_dir/plots/inflight_queue.html, full page width (see FigurePage)
+```
+
+- **Exact, not sampled.** Each event moves the line at its own instant; nothing is binned.
+- **Retries count.** An LbRetry is one more attempt in flight, and one more entry while it waits.
+- **What it does not show.** Work a backend still holds after the Ingress ended the attempt (a cancelled attempt
+  before the server's next check) is not in flight here.
+
+Worked example (one point, two backends):
+
+| Input | Events | Plotted | Check |
+|---|---|---|---|
+| ForwardLog `(1.0 s, 0, ok, 0.4 s)`, `(1.2 s, 0, ok, 0.5 s)` | server 0: +1 at 0.6, +1 at 0.7, −1 at 1.0, −1 at 1.2 | (0,0), (0.6,1), (0.7,2), (1.0,1), (1.2,0) | starts `t − latency` |
+| ForwardLog `(2.0 s, 1, cancelled, 0.1 s)` | server 1: +1 at 1.9, −1 at 2.0 | (0,0), (1.9,1), (2.0,0) | every outcome counts |
+| queue: `queued` 0.1 s, `queued` 0.1 s, `sent` 0.3 s, `dropped` (wait 0) 0.4 s, `dropped` (wait 0.5 s) 0.6 s | +2 at 0.1, −1 at 0.3, −1 at 0.6 | (0,0), (0.1,2), (0.3,1), (0.6,0) | same instant grouped; admission drop ignored |
+
+| Situation | Result |
+|---|---|
+| Neither file for a point (e.g. a run made before them) | Point left out |
+| No queue trace (Go Ingress, or a filter without a wait queue) | Only the in-flight lines |
+| Truncated last line | Rows up to it are used |
+| No done point has either file | No `inflight_queue.html`; any earlier one is deleted |
 
 ## ExpectedWaitPlot
 
