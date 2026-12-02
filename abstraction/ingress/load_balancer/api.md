@@ -24,6 +24,7 @@ From the Ingress parameters ([../api.md#program-parameters](../api.md#program-pa
 | `lb_oracle_workers` | comma-separated u32 `>= 1`, one per backend | none | Each server's `n_worker_threads` (`k`). Required with `lb_filter = oracle`, rejected otherwise ([design.md#oraclefilter](design.md#oraclefilter)) |
 | `lb_oracle_queue` | `fifo` \| `edf` | `fifo` | The OracleQueue's order: arrival, or earliest RequestDeadline first (OracleEdf). Only with `lb_filter = oracle` ([design.md#oraclefilter](design.md#oraclefilter)) |
 | `lb_oracle_gate` | integer `1 ..= 2^32-1` | `1` | OracleGate `g`: a server is sent requests only while `inflight < g × k`. Only with `lb_filter = oracle` ([design.md#oraclefilter](design.md#oraclefilter)) |
+| `lb_oracle_pace` | finite number `> 0` | `1` | OraclePace `p`: a server is sent at most one request per `service_time / (p × k)`, i.e. at `p` times its current service rate. Only with `lb_filter = oracle` ([design.md#oraclefilter](design.md#oraclefilter)) |
 | `ewma_beta` | float, `0 <= ewma_beta <= 1` | `0.7` | Weight of the old value in each EwmaLatency update ([design.md#ewmalatency](design.md#ewmalatency)) |
 
 ## Constants

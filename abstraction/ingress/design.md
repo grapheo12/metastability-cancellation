@@ -99,7 +99,8 @@ function validate(params):
                                                              else error "lb_oracle_workers must have one integer >= 1 per backend"
         lb_oracle_queue in {fifo, edf}                       else error "lb_oracle_queue must be fifo or edf"   # default fifo
         lb_oracle_gate is an integer in 1 ..= 2^32-1        else error "lb_oracle_gate must be an integer >= 1"   # default 1
-    else: none of lb_oracle_scenarios, lb_oracle_seed, lb_oracle_workers, lb_oracle_queue, lb_oracle_gate is given
+        lb_oracle_pace > 0 and finite                       else error "lb_oracle_pace must be a finite number > 0"   # default 1
+    else: none of lb_oracle_scenarios, lb_oracle_seed, lb_oracle_workers, lb_oracle_queue, lb_oracle_gate, lb_oracle_pace is given
                                                              else error "<parameter> needs lb_filter oracle"
     lb_retry_late_factor >= 0 and finite                     else error             # default 10
     return IngressConfig(..., duration_ns = round(duration_s * 1e9) if cancel_rate > 0,

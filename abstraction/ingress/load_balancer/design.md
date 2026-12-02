@@ -1775,8 +1775,9 @@ deployable policy: real servers do not publish their future.
   (default 1: only to a free worker; 2: also one wave queued behind the workers). `inflight` counts this Ingress's
   attempts in progress at the server, from the pick to the answer or the end of the attempt. With `g >= 2` a server
   whose workers are all busy can be picked, and its OracleEstimate is two service times.
-- **Pacing.** A server is eligible only if nothing was sent to it in the last `service_ns / k`, its current service
-  time divided by its workers: `1 / (k × current_service_rate)`.
+- **Pacing.** A server is eligible only if nothing was sent to it in the last `service_ns / (p × k)`: one send per
+  `1 / (p × k × current_service_rate)`, `p` being the **OraclePace** `lb_oracle_pace` (default 1: the server's own
+  service rate; 1.25: a quarter faster, which only adds sends when the OracleGate lets `inflight` exceed `k`).
 - **Choice.** The head of the OracleQueue goes to the eligible server with the least **OracleEstimate**. If no server
   is eligible, the head and everything behind it wait.
 
@@ -1802,7 +1803,7 @@ function oracle_eligible(s, now):
     d = service_ns(mirror_state(o.mirror, now))
     if d is +infinity: return false                          # stalled: rate 0, no pacing slot ever opens
     if o.inflight >= lb.oracle_gate * o.k: return false      # gate (OracleGate g; u64)
-    gap_ns = d div o.k                                       # u64 floor: 1 / (k × current_service_rate)
+    gap_ns = floor(float(d) / (lb.oracle_pace * float(o.k)))  # binary64, then floor to u64 ns: 1 / (p × k × rate)
     return o.last_send_ns is none or now - o.last_send_ns >= gap_ns
 
 procedure oracle_admit(lb, request, now):   # admit_peak and retry_peak under this filter
@@ -1885,6 +1886,9 @@ armed at `t = 0`:
 | 59.8 s | 10 | 59 s | no | +∞ | gate; at `59.8 + 0.4 = 60.2 s` the server is down |
 | 70 s | 0 | 59.9 s | no | +∞ | down: stalled |
 | 81 s | 0 | 59.9 s | yes | 1.6 s | crawl: gap `1.6 s div 10 = 160 ms` |
+
+With OraclePace `p = 1.25`, `k = 10`, fast (400 ms): `gap = floor(4e8 / 12.5) = 32_000_000` ns (32 ms, against 40 ms
+at `p = 1`); crawl (1.6 s): `floor(1.6e9 / 12.5) = 128_000_000` ns; `k = 1`, fast: `floor(4e8 / 1.25) = 320_000_000` ns.
 
 The same server with OracleGate `g = 2`:
 
