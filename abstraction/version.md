@@ -275,3 +275,4 @@
 | 0.80.1 | 2026-12-01T00:00:00Z | Child bump: benchmark_runner 0.31.0 (config 0.38.0) |
 | 0.81.0 | 2026-12-01T00:00:00Z | Glossary OracleLdf; `lb_oracle_queue` value `ldf`. Child bump: ingress 0.28.0 (load_balancer 0.38.0) |
 | 0.81.1 | 2026-12-01T00:00:00Z | Child bump: benchmark_runner 0.32.0 (experiment_executor 0.15.0, result_plotter 0.26.1) |
+| 0.82.0 | 2026-12-02T00:00:00Z | Glossary OracleEdfFit; `lb_oracle_queue` value `edf_fit`. Child bump: ingress 0.29.0 (load_balancer 0.39.0) |

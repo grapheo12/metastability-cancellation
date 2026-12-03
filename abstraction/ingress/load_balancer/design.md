@@ -1769,8 +1769,15 @@ deployable policy: real servers do not publish their future.
 - **One queue.** Every request, first attempt or LbRetry, waits in one **OracleQueue** and is sent only from it.
   The Ingress runs a single worker under this filter (`ORACLE_WORKERS = 1`), so there is one balancer and one queue.
   Its order is `lb_oracle_queue`: `fifo` (default, arrival order), `edf` (**OracleEdf**: earliest RequestDeadline
-  first, ties in arrival order, no RequestDeadline last) or `ldf` (**OracleLdf**, below). An LbRetry keeps its
-  request's RequestDeadline, so under `edf` it goes ahead of the first attempts that arrived after its request.
+  first, ties in arrival order, no RequestDeadline last), `ldf` (**OracleLdf**, below) or `edf_fit`
+  (**OracleEdfFit**, below). An LbRetry keeps its request's RequestDeadline, so under `edf` and `edf_fit` it goes
+  ahead of the first attempts that arrived after its request.
+- **OracleEdfFit.** Under `edf_fit` the order is OracleEdf's, but the queue never stalls on its head: the head is the
+  first entry in that order for which `pick` finds a server, and every entry no eligible server fits (OracleFit) is
+  passed over, first attempts as well as LbRetries. So when the most urgent entries fit only a fast server that is
+  full or paced, a slower eligible server takes the earliest entry it can still finish in time instead of idling,
+  and the fast server gets the most urgent entry as soon as its slot opens. A passed-over entry keeps its place and is
+  still dropped when it becomes late or hopeless.
 - **OracleLdf.** Under `ldf` the OracleQueue has two sections. **Section 1** (the **LdfWindow**) holds at most
   `C = Σ k_s` entries (the backends' worker counts from `lb_oracle_workers`: `k × number of servers` when all have
   `k`), ordered by **most time left first** (latest RequestDeadline first, ties in arrival order, no RequestDeadline
@@ -1785,7 +1792,7 @@ deployable policy: real servers do not publish their future.
   `1 / (p × k × current_service_rate)`, `p` being the **OraclePace** `lb_oracle_pace` (default 1: the server's own
   service rate; 1.25: a quarter faster, which only adds sends when the OracleGate lets `inflight` exceed `k`).
 - **Choice.** The head of the OracleQueue goes to the eligible server with the least **OracleEstimate**. If no server
-  is eligible, the head and everything behind it wait.
+  is eligible, the head and everything behind it wait (`fifo`, `edf`, `ldf`); under `edf_fit` the next entry is tried.
 
 ```
 ORACLE_WORKERS = 1                    # Ingress workers under lb_filter = oracle
@@ -1833,11 +1840,12 @@ procedure oracle_try(lb, now):        # each scan tick
         head = none
         for e in Q:
             if e is an LbRetry and its RequestDeadline has passed: continue      # never failed, never sent late
-            if e is an LbRetry and pick(e) is none: continue                       # RetryBypass
+            if pick(e) is none and (e is an LbRetry or lb.oracle_queue == edf_fit): continue
+                                                       # RetryBypass; OracleEdfFit: every entry no server fits
             head = e; break
         if head is none: return
         best = pick(head)
-        if best is none: return                              # head-of-line: everything behind it waits
+        if best is none: return                              # head-of-line (fifo, edf, ldf): everything behind it waits
         o = orc[best]
         if o.mirror is not armed: mirror_arm(o.mirror, now)  # this send is the server's first /ping
         o.inflight = o.inflight + 1; o.last_send_ns = now
@@ -1867,12 +1875,14 @@ procedure oracle_on_end(s):           # the attempt at s answered (response head
   gate and pacing, so it drops only what no server could serve in time even if sent now; a request can still finish
   late after waiting for a worker or behind the head. LbRetries are never dropped, as in [HopelessDrop](#hopelessdrop).
 - **OracleFit.** A server is a candidate for an entry only if its OracleEstimate fits in the entry's time left. When
-  no server fits now (the fast one is paced or full, the others too slow), the head is not sent elsewhere: the
-  OracleQueue stalls until a slot opens on a server that fits, or the head is dropped (its RequestDeadline passes, or
-  OracleHopeless). A request is never sent where it cannot finish in time.
+  no server fits now (the fast one is paced or full, the others too slow), the head is not sent elsewhere: under
+  `fifo`, `edf` and `ldf` the OracleQueue stalls until a slot opens on a server that fits, or the head is dropped (its
+  RequestDeadline passes, or OracleHopeless); under `edf_fit` the entries behind it are tried (OracleEdfFit). A
+  request is never sent where it cannot finish in time.
 - **RetryBypass.** An LbRetry that no eligible server can take is passed over, not waited on: with two backends a
   retry may only go to the backend its request has not tried, and when that one is stalled the retry would otherwise
-  block every request behind it until its first attempt answers. First attempts keep head-of-line order.
+  block every request behind it until its first attempt answers. First attempts keep head-of-line order, except
+  under `edf_fit`, where every entry is passed over this way.
 - **Head-of-line.** Only the head is sent. A retry whose RequestDeadline has passed is skipped, not removed: an LbRetry
   is never failed while its request's first attempt runs, and it leaves the queue when its request ends.
 - **Requests without a RequestDeadline** wait in the same queue and are never dropped.
@@ -1934,11 +1944,11 @@ OracleHopeless (`lb_hopeless_drop = true`) and OracleEdf, two servers:
 | down, down | 10 ms | no | all stalled |
 | fast, fast | 10 ms, an LbRetry | no | retries are never dropped |
 
-| Queue (arrival order: kind, RequestDeadline) | `fifo` head | `edf` head | `ldf` head (`C >= 3`) |
-|---|---|---|---|
-| first 5 s, first 6 s, retry 3 s | first 5 s | retry 3 s | first 6 s |
-| first 5 s, retry 3 s (passed), first 6 s | first 5 s | first 5 s (the late retry is skipped) | first 6 s |
-| first none, first 6 s | first none | first 6 s | first none |
+| Queue (arrival order: kind, RequestDeadline) | `fifo` head | `edf` head | `ldf` head (`C >= 3`) | `edf_fit` head (every entry fits a server) |
+|---|---|---|---|---|
+| first 5 s, first 6 s, retry 3 s | first 5 s | retry 3 s | first 6 s | retry 3 s |
+| first 5 s, retry 3 s (passed), first 6 s | first 5 s | first 5 s (the late retry is skipped) | first 6 s | first 5 s |
+| first none, first 6 s | first none | first 6 s | first none | first 6 s |
 
 OracleLdf with `C = 2`, first attempts arriving with RequestDeadlines 5, 6, 3 and 7 s:
 
@@ -1948,6 +1958,16 @@ OracleLdf with `C = 2`, first attempts arriving with RequestDeadlines 5, 6, 3 an
 | 6 is sent | 5, 3 | 7 | 5 | refill pulls 3, the oldest of section 2, not 7 |
 | 5 is sent | 7, 3 | — | 7 | refill pulls 7 |
 | no server fits 7 now | 7, 3 | — | none sent | OracleFit: the queue stalls (3 is not sent past it) |
+
+OracleEdfFit against OracleEdf, A crawl (1.6 s) and B fast (0.4 s), first attempts with 0.42 s, 0.9 s and 2.5 s
+left:
+
+| A | B | `edf` sends | `edf_fit` sends | Check |
+|---|---|---|---|---|
+| eligible | paced | nothing: the queue stalls | 2.5 s → A | 0.42 and 0.9 fit only B (`1.6 > 0.9`); `1.6 <= 2.5` |
+| paced (just sent) | eligible | 0.42 s → B | 0.42 s → B | the most urgent entry first; `0.4 <= 0.42` |
+| paced | paced | nothing | nothing | no server is eligible: every entry is passed over |
+| eligible | paced, an LbRetry with 3 s left that tried A | nothing | 2.5 s → A | `edf` stalls on 0.42 before reaching the retry; `edf_fit` passes over 0.42, 0.9 and sends 2.5; the retry (it tried A, so only B) waits for B |
 
 ## ScenarioMirror
 
