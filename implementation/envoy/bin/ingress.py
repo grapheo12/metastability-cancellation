@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Source: abstraction/ingress/design.md (ingress v0.28.0)
-# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.38.0)
+# Source: abstraction/ingress/design.md (ingress v0.29.0)
+# Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.39.0)
 # Source: abstraction/ingress/frontend/design.md (frontend v0.11.0)
 # Source: abstraction/ingress/retry_policy/design.md (retry_policy v0.8.0)
 # Source: abstraction/ingress/upstream_pool/design.md (upstream_pool v0.1.2)
@@ -227,8 +227,8 @@ def validate_oracle(args):
     args.lb_oracle_workers = workers
     if args.lb_oracle_queue is None:
         args.lb_oracle_queue = "fifo"
-    if args.lb_oracle_queue not in ("fifo", "edf", "ldf"):
-        fail("lb_oracle_queue must be fifo, edf or ldf")
+    if args.lb_oracle_queue not in ("fifo", "edf", "ldf", "edf_fit"):
+        fail("lb_oracle_queue must be fifo, edf, ldf or edf_fit")
     try:
         gate = int(args.lb_oracle_gate if args.lb_oracle_gate is not None else "1", 10)
     except ValueError:
@@ -375,8 +375,8 @@ def oracle_config(args, backends):
                                          for f, row in m["p"].items()]}
         servers.append(server)
     # Design: abstraction/ingress/load_balancer/design.md#oraclefilter
-    return {"oracle": {"servers": servers, "seed": str(args.lb_oracle_seed), "edf": args.lb_oracle_queue == "edf",
-                       "ldf": args.lb_oracle_queue == "ldf",
+    return {"oracle": {"servers": servers, "seed": str(args.lb_oracle_seed), "edf": args.lb_oracle_queue in ("edf", "edf_fit"),
+                       "ldf": args.lb_oracle_queue == "ldf", "edf_fit": args.lb_oracle_queue == "edf_fit",
                        "gate": args.lb_oracle_gate, "pace": args.lb_oracle_pace},
             "queue_tick": ORACLE_TICK}
 

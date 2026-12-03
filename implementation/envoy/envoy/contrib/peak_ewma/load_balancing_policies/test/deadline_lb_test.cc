@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.38.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.39.0)
 // impl/envoy (cancellation testbed): tests of the peak_ewma_deadline load balancer (deadline_lb.h): the deadline
 // filter over every host, the lowest-cost choice, and the per-worker FIFO wait queue.
 
@@ -647,10 +647,11 @@ TEST_F(PeakEwmaDeadlineQueueProbeTest, HopelessDropUsesTheCleanRtprop) {
 class PeakEwmaDeadlineOracleTest : public PeakEwmaDeadlineTest {
 protected:
   void configure(uint64_t service0_us, uint64_t service1_us, uint32_t k, bool edf = false, bool hopeless = false,
-                 uint32_t gate = 1, bool ldf = false) {
+                 uint32_t gate = 1, bool ldf = false, bool edf_fit = false) {
     auto* oracle = config_.mutable_oracle();
     oracle->set_seed(0);
     oracle->set_ldf(ldf);
+    oracle->set_edf_fit(edf_fit);
     oracle->set_gate(gate);
     oracle->set_edf(edf);
     config_.set_hopeless_drop(hopeless);
@@ -898,6 +899,54 @@ TEST_F(PeakEwmaDeadlineOracleTest, LdfWindowLatestDeadlineFirstAndRefill) {
   EXPECT_CALL(d7->context, onAsyncHostSelection(_, _)).Times(0);
   timer->invokeCallback();
   EXPECT_EQ(lb_->oracleQueueLength(), 2u); // window [7, 3]
+}
+
+// OracleEdfFit worked example: host 0 crawls (1.6 s), host 1 is fast (0.4 s), k = 10. Host 1 is full, host 0 free:
+// the entries with 0.54 s and 1.04 s left fit only host 1 and are passed over; the one with 2.34 s goes to host 0.
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, EdfFitSendsTheFirstEntryThatFits) {
+  configure(1600000, 400000, 10, /*edf=*/true, /*hopeless=*/false, /*gate=*/1, /*ldf=*/false, /*edf_fit=*/true);
+  auto x = request(9000 * kMs);
+  auto y = request(9000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&x->context).host, hosts_[1]);
+  EXPECT_EQ(lb_->chooseHost(&y->context).host, hosts_[0]); // host 1 paced: the only eligible one
+  for (int i = 0; i < 9; ++i) {
+    oracle(1).commit(mono_ns_); // host 1: 10 in flight, the gate is closed
+  }
+  Event::MockTimer* timer = expectTimer();
+  auto urgent = request(700 * kMs);
+  auto mid = request(1200 * kMs);
+  auto roomy = request(2500 * kMs);
+  for (auto* r : {urgent.get(), mid.get(), roomy.get()}) {
+    EXPECT_EQ(lb_->chooseHost(&r->context).host, nullptr); // host 0 paced (160 ms), host 1 full
+  }
+  advance(160); // host 0's pacing gap is over
+  expectSent(*roomy, 0); // 2.34 s left >= 1.6 s
+  EXPECT_CALL(urgent->context, onAsyncHostSelection(_, _)).Times(0);
+  EXPECT_CALL(mid->context, onAsyncHostSelection(_, _)).Times(0);
+  timer->invokeCallback(); // OracleEdf would stall on urgent here
+  testing::Mock::VerifyAndClearExpectations(&urgent->context);
+  testing::Mock::VerifyAndClearExpectations(&mid->context);
+  EXPECT_EQ(lb_->oracleQueueLength(), 2u);
+  oracle(1).end(); // a slot on host 1: the most urgent entry first
+  expectSent(*urgent, 1);
+  EXPECT_CALL(mid->context, onAsyncHostSelection(_, _)).Times(0);
+  timer->invokeCallback();
+  EXPECT_EQ(lb_->oracleQueueLength(), 1u); // mid waits: host 1 paced again, host 0 too slow
+}
+
+// OracleEdfFit admission: an entry no server fits does not hold back a new request that one does.
+// Design: abstraction/ingress/load_balancer/design.md#oraclefilter
+TEST_F(PeakEwmaDeadlineOracleTest, EdfFitAdmitsWhenNothingWaitingFits) {
+  configure(1600000, 400000, 10, /*edf=*/true, /*hopeless=*/false, /*gate=*/1, /*ldf=*/false, /*edf_fit=*/true);
+  auto x = request(9000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&x->context).host, hosts_[1]); // host 1 paced (40 ms)
+  expectTimer();
+  auto urgent = request(420 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&urgent->context).host, nullptr); // fits only host 1, paced: waits
+  auto roomy = request(4000 * kMs);
+  EXPECT_EQ(lb_->chooseHost(&roomy->context).host, hosts_[0]); // nothing waiting fits: sent at once to host 0
+  EXPECT_EQ(lb_->oracleQueueLength(), 1u);
 }
 
 // Design: abstraction/ingress/load_balancer/design.md#oraclefilter

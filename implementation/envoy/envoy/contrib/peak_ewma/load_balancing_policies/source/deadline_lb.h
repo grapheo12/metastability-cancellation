@@ -288,7 +288,8 @@ private:
   const bool queue_rtprop_;  // QueueRtpropFilter (lb_filter = queue_rtprop or queue_rtprop_probe)
   const bool queue_probe_;   // QueueProbe and CleanRtprop (lb_filter = queue_rtprop_probe)
   const absl::optional<OracleConfig> oracle_; // OracleFilter (lb_filter = oracle)
-  const bool oracle_edf_;                     // OracleEdf (lb_oracle_queue = edf)
+  const bool oracle_edf_;                     // OracleEdf (lb_oracle_queue = edf or edf_fit)
+  const bool oracle_edf_fit_;                 // OracleEdfFit (lb_oracle_queue = edf_fit): never stall on the head
   std::list<Entry> oracle_queue_; // OracleQueue: first attempts and LbRetries, FIFO (section 2 under ldf)
   // OracleLdf (lb_oracle_queue = ldf): section 1, the LdfWindow, of at most oracle_window_ entries.
   const bool oracle_ldf_;

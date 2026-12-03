@@ -95,6 +95,8 @@ message Oracle {
   double pace = 5; // OraclePace (lb_oracle_pace): pacing gap service / (pace x worker_count); 0 means 1
   bool ldf = 6;    // OracleLdf (lb_oracle_queue = ldf): a window of sum(worker_count) entries, latest deadline
                    // first, refilled from a FIFO behind it; never set together with edf
+  bool edf_fit = 7; // OracleEdfFit (lb_oracle_queue = edf_fit, set with edf): an entry no eligible server fits is
+                    // passed over, first attempts too, so the queue never stalls on its head
 }
 
 // One server: its address (host:port, as in the cluster), worker count and ServiceScenario.

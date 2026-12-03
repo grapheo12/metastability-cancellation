@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.38.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.39.0)
 // Source: abstraction/protocol/design.md (protocol v0.8.0)
 #include "contrib/peak_ewma/load_balancing_policies/source/deadline_lb.h"
 
@@ -330,6 +330,7 @@ PeakEwmaDeadlineLoadBalancer::PeakEwmaDeadlineLoadBalancer(
       queue_probe_(config.queue_rtprop() && config.queue_probe()),
       oracle_(config.has_oracle() ? absl::make_optional(config.oracle()) : absl::nullopt),
       oracle_edf_(config.has_oracle() && config.oracle().edf()),
+      oracle_edf_fit_(config.has_oracle() && config.oracle().edf_fit()),
       oracle_ldf_(config.has_oracle() && config.oracle().ldf()), oracle_window_([&config]() {
         size_t c = 0;
         for (const auto& s : config.oracle().servers()) {
@@ -816,7 +817,8 @@ void PeakEwmaDeadlineLoadBalancer::scan() {
   }
 }
 
-// True if some waiting entry can be the OracleQueue's head: not gone, and not an LbRetry past its deadline.
+// True if some waiting entry can be the OracleQueue's head: not gone, not an LbRetry past its deadline, and (an LbRetry,
+// or any entry under OracleEdfFit) one some eligible server fits.
 bool PeakEwmaDeadlineLoadBalancer::oracleHasHead(int64_t now_unix_ns) {
   if (oracle_ldf_ && !oracle_queue_.empty()) {
     return true; // OracleLdf: section 2 waits behind a full window
@@ -825,7 +827,9 @@ bool PeakEwmaDeadlineLoadBalancer::oracleHasHead(int64_t now_unix_ns) {
     if (*e.gone || (e.retry && e.deadline_unix_ns - now_unix_ns <= 0)) {
       continue;
     }
-    if (!e.retry || oraclePick(e.context, e.deadline_unix_ns - now_unix_ns, /*commit=*/false) != nullptr) {
+    // RetryBypass; OracleEdfFit: an entry no eligible server fits is no head, first attempts too.
+    if (!(e.retry || oracle_edf_fit_) ||
+        oraclePick(e.context, e.deadline_unix_ns - now_unix_ns, /*commit=*/false) != nullptr) {
       return true;
     }
   }
@@ -917,8 +921,8 @@ void PeakEwmaDeadlineLoadBalancer::oracleTry() {
         continue; // a late LbRetry is skipped, never failed
       }
       host = oraclePick(e->context, e->deadline_unix_ns - now);
-      if (host == nullptr && e->retry) {
-        continue; // RetryBypass: no eligible server may take it; it does not block the queue
+      if (host == nullptr && (e->retry || oracle_edf_fit_)) {
+        continue; // RetryBypass; OracleEdfFit: no eligible server fits it; it does not block the queue
       }
       head = e;
       break;

@@ -1,4 +1,4 @@
-// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.38.0)
+// Source: abstraction/ingress/load_balancer/design.md (load_balancer v0.39.0)
 // validation/envoy-god: ScenarioMirror and OracleHost against the spec's worked examples.
 #include <cstdint>
 
